@@ -679,5 +679,9 @@
   "product.tax_help": "This product uses the default tax category and ships as a physical item.",
   "product.tax_loading": "Loading tax and delivery options",
   "product.tax_error": "Could not load tax and delivery options. Retry to change them.",
-  "product.price_refused": "This price is too large or has too many decimals for the currency. Enter a smaller or rounder amount."
+  "product.price_refused": "This price is too large or has too many decimals for the currency. Enter a smaller or rounder amount.",
+  "order.fee": "Fees",
+  "order.included_tax": "Includes {amount} tax",
+  "order.amount_due": "Amount due",
+  "order.totals_empty": "No discounts, fees, or taxes on this order."
 }

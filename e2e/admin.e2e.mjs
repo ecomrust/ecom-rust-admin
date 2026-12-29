@@ -560,6 +560,7 @@ async function run() {
   const shipped = await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await payments({ store, base, orders: shipped });
   await paymentMethods({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -1631,4 +1632,350 @@ async function paymentMethods({ store, base, shopper, variant, method }) {
   }
   await page.click("Back to settings");
   await until("settings", async () => (await page.path()).endsWith("/settings"));
+}
+
+async function pricing({ store, base, shopper, variant, method, productPath }) {
+  const staff = await staffHeaders(store);
+  const promotions = async () => (await api("GET", "/admin/promotions", staff)).data;
+  const categories = async () => (await api("GET", "/admin/tax_categories", staff)).data;
+  const rates = async () => (await api("GET", "/admin/tax_rates", staff)).data;
+  const market = async () => (await api("GET", "/admin/markets", staff)).data.find((m) => m.is_default);
+  const when = (selector, value) => page.eval((selector, value) => {
+    const el = document.querySelector(selector);
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, selector, value);
+  const invalid = (selector) => until(`${selector} error`, () => page.exists(`${selector}[aria-invalid="true"]`));
+  const checked = (selector) => page.eval((selector) => document.querySelector(selector)?.checked, selector);
+  const selected = (selector) => page.eval((selector) => document.querySelector(selector)?.selectedOptions[0]?.text, selector);
+  const remove = async (label, message) => {
+    await page.click(label);
+    await page.see(message);
+    await page.click(label, "dialog[open]");
+  };
+  const refuse = (verb, suffix, status, code) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+  const used = "This promotion has been used on an order. Give it an end date to stop it.";
+  const promoError = "Could not save this promotion. Fix the highlighted fields and save again.";
+
+  step("promotions");
+  // A store time zone other than UTC, so the conversion shows.
+  const settings = await api("GET", "/admin/store", staff);
+  await api("PATCH", "/admin/store", staff, { timezone: "Asia/Kolkata", lock_version: settings.lock_version });
+  await page.click("Promotions", "nav");
+  await page.see("No promotions yet");
+  await page.see("Create a promotion to discount orders automatically or with a coupon code.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("promotions-empty");
+  await page.click("Create promotion");
+  await page.see("Name the promotion and choose whether it applies automatically or with a coupon code.");
+  await page.see("Times are in Asia/Kolkata.");
+  assert.equal(await accents(), 1);
+  await page.click("Create promotion", 'form[aria-label="Create promotion"]');
+  await page.see(promoError);
+  await invalid("#promotion-code");
+  await checkLayouts("promotion-errors");
+  const create = () => page.click("Create promotion", 'form[aria-label="Create promotion"]');
+  await page.fill("#promotion-name", "Welcome");
+  await page.fill("#promotion-description", "First order");
+  await page.fill("#promotion-code", "WELCOME10");
+  await page.fill("#promotion-value", "120");
+  await create();
+  await page.see("Enter a percentage above 0 and at most 100, such as 10.");
+  await page.fill("#promotion-value", "10");
+  await page.fill("#promotion-minimum", "10");
+  await page.fill("#promotion-limit", "50");
+  await when("#promotion-starts", "2026-01-01T10:00");
+  await when("#promotion-ends", "2099-01-01T10:00");
+  await checkLayouts("promotion-form", { mobile: true });
+  await create();
+  await page.see("Promotion saved.");
+  await until("promotion route", async () => /promotions\/[0-9a-f-]{36}$/.test(await page.path()));
+  const [coupon] = await promotions();
+  assert.equal(coupon.code, "welcome10");
+  assert.equal(coupon.starts_at, "2026-01-01T04:30:00.000Z");
+  assert.equal(coupon.usage_limit, 50);
+  assert.equal(coupon.rules[0].config.amount_min, "10.00");
+  assert.equal(coupon.actions[0].calculator.config.percent, "10");
+  assert.equal(await page.value("#promotion-starts"), "2026-01-01T10:00");
+  await page.see("0 / 50");
+  await page.fill("#promotion-value", "20");
+  await when("#promotion-ends", "");
+  await page.click("Save promotion");
+  await page.see("20%");
+  const edited = await api("GET", `/admin/promotions/${coupon.id}`, staff);
+  assert.equal(edited.expires_at, null);
+  assert.equal(edited.starts_at, coupon.starts_at);
+  await checkLayouts("promotion-editor", { desktop: true });
+
+  await page.click("Back to promotions");
+  await page.click("Create promotion", "header");
+  await page.fill("#promotion-name", "Copycat");
+  await page.fill("#promotion-code", "welcome10");
+  await page.fill("#promotion-value", "5");
+  await create();
+  await page.see("That code is already in use. Enter another code.");
+  await invalid("#promotion-code");
+  await page.click("Automatic");
+  await until("code hidden", async () => !(await page.exists("#promotion-code")));
+  await page.fill("#promotion-name", "Autumn sale");
+  await page.click("Fixed amount");
+  await page.see("Amount off (USD)");
+  await page.fill("#promotion-value", "2");
+  await create();
+  await page.see("Promotion saved.");
+  const auto = (await promotions()).find((p) => p.name === "Autumn sale");
+  assert.equal(auto.kind, "automatic");
+  assert.equal(auto.code, null);
+  assert.equal(auto.actions[0].calculator.config.amount.amount, "2.00");
+  await page.click("Back to promotions");
+  await page.see("Autumn sale");
+  await page.see("2 items");
+  await checkLayouts("promotions", { desktop: true, mobile: true });
+  await page.fill("#search", "nothing");
+  await page.click("Search promotions");
+  await page.see("No matches for this search");
+  await page.fill("#search", "welcome");
+  await page.key("Enter");
+  await page.see("1 item");
+  await page.fill("#search", "");
+  await page.key("Enter");
+  await page.see("Autumn sale");
+
+  const spare = await api("POST", "/admin/promotions", staff, { name: "Spare", kind: "automatic",
+    actions: [{ kind: "order_discount", calculator: { kind: "flat_percent_item_total", config: { percent: "1" } } }] });
+  await page.goto(`${base}/promotions/${spare.id}`);
+  await refuse("DELETE", `/promotions/${spare.id}`, 500, "internal_error");
+  await remove("Delete promotion", "This promotion will be removed from open carts and deleted.");
+  await page.see("Could not delete this promotion.");
+  await page.intercepting(null);
+  await remove("Delete promotion", "This promotion will be removed from open carts and deleted.");
+  await page.see("Promotion deleted.");
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
+  await page.gone("Spare");
+
+  step("promotion permissions and errors");
+  await as(["read_promotions"]);
+  await page.goto(`${base}/promotions?new`);
+  await page.see("Autumn sale");
+  const readOnly = await page.text();
+  assert.ok(!readOnly.includes("Create promotion") && !readOnly.includes("Open tax settings"));
+  await page.click("Autumn sale");
+  await until("read-only promotion", () => page.exists('section[aria-label="Promotion"] dl'));
+  assert.equal(await page.disabled("Save promotion"), undefined);
+  assert.equal(await page.exists("#promotion-name"), false);
+  await checkLayouts("promotion-read-only");
+  await as(["read_products"]);
+  page.requests.length = 0;
+  await page.goto(`${base}/promotions`);
+  await until("signed in", () => page.requests.some((r) => r.url.endsWith("/me")));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/promotions")), false);
+  await page.rewriting(null);
+  await loadFails("/promotions", `${base}/promotions`, "Could not load promotions. Retry, or sign in again if your session expired.");
+  await loadFails(`/promotions/${auto.id}`, `${base}/promotions/${auto.id}`, "Could not load this promotion. Retry, or return to promotions.");
+  await page.goto(`${base}/promotions/00000000-0000-7000-8000-000000000000`);
+  await page.see("This page does not exist.");
+
+  step("tax settings");
+  const taxes = `${base}/settings/taxes`;
+  await page.goto(`${base}/promotions`);
+  await page.click("Open tax settings");
+  await page.see("No tax rates yet");
+  await page.see("Choose whether your prices already include tax.");
+  await until("exclusive", () => checked('input[value="exclusive"]'));
+  assert.equal(await accents(), 1);
+  await checkLayouts("taxes-empty");
+  await page.click("Create tax category");
+  await page.see("Name a group of products taxed the same way.");
+  await page.click("Create tax category", 'form[aria-label="Create tax category"]');
+  await page.see("Could not save this tax category. Fix the highlighted fields and save again.");
+  await page.fill("#tax-category-name", "default");
+  await page.click("Create tax category", 'form[aria-label="Create tax category"]');
+  await page.see("That name is already in use. Choose another name.");
+  await checkLayouts("tax-category-form");
+  await page.fill("#tax-category-name", "Ceramics");
+  await page.click("Create tax category", 'form[aria-label="Create tax category"]');
+  await page.see("Tax category saved.");
+  await page.see("Ceramics");
+  const ceramics = (await categories()).find((c) => c.name === "Ceramics");
+  const fallback = (await categories()).find((c) => c.is_default);
+  await page.goto(`${taxes}?tax_category=${fallback.id}`);
+  await page.see("The default tax category cannot be deleted. Make another category the default first.");
+  assert.equal(await page.disabled("Delete tax category"), undefined);
+  await page.click("Close form");
+  await page.click("Ceramics");
+  await until("category editor", async () => (await page.value("#tax-category-name")) === "Ceramics");
+  await page.fill("#tax-category-name", "Pottery");
+  await page.click("Save tax category");
+  await page.see("Pottery");
+
+  await page.click("Create tax rate");
+  await page.see("Enter a percentage and the tax category it applies to.");
+  assert.equal(await page.value("#tax-rate-country"), "US");
+  await page.click("Create tax rate", 'form[aria-label="Create tax rate"]');
+  await page.see("Could not save this tax rate. Fix the highlighted fields and save again.");
+  await invalid("#tax-rate-percent");
+  await page.fill("#tax-rate-country", "");
+  await until("state off", () => page.eval(() => document.querySelector("#tax-rate-state").disabled));
+  await page.fill("#tax-rate-country", "us");
+  await until("state on", () => page.eval(() => !document.querySelector("#tax-rate-state").disabled));
+  await page.fill("#tax-rate-name", "Sales");
+  await page.fill("#tax-rate-percent", "8.25");
+  await page.choose("#tax-rate-category", "Pottery");
+  assert.equal(await accents(), 1);
+  await checkLayouts("tax-rate-form", { mobile: true });
+  await page.click("Create tax rate", 'form[aria-label="Create tax rate"]');
+  await page.see("Tax rate saved.");
+  await page.see("8.25%");
+  const [rate] = await rates();
+  assert.equal(rate.rate, "0.0825");
+  assert.equal(rate.tax_category_id, ceramics.id);
+  assert.equal(rate.country_code, "US");
+  await page.click("Sales");
+  await until("rate editor", async () => (await page.value("#tax-rate-percent")) === "8.25");
+  assert.equal(await selected("#tax-rate-category"), "Pottery");
+  await page.fill("#tax-rate-percent", "10");
+  await page.click("Save tax rate");
+  await page.see("10%");
+  await checkLayouts("taxes", { desktop: true, mobile: true });
+
+  await refuse("PATCH", `/markets/${(await market()).id}`, 500, "internal_error");
+  await page.click("Prices include tax");
+  await page.click("Save tax mode");
+  await page.see("Could not save the tax mode. Retry, or reload the page to see the current value.");
+  await checkLayouts("tax-mode-error");
+  await page.intercepting(null);
+
+  step("product tax category");
+  await page.goto(`${kernel.origin}${productPath}`);
+  await page.see("This product uses the default tax category and ships as a physical item.");
+  await page.choose("#tax-category", "Pottery");
+  await page.fill("#price-0", "100000000000000000000");
+  await page.click("Save product");
+  await page.see(saveError);
+  await invalid("#price-0");
+  await page.see("This price is too large or has too many decimals for the currency.");
+  await checkLayouts("product-price-error");
+  await page.fill("#price-0", "18.00");
+  await page.click("Save product");
+  await page.see("Product saved.");
+  const productId = productPath.split("/").pop();
+  assert.equal((await api("GET", `/admin/products/${productId}`, staff)).tax_category_id, ceramics.id);
+  await page.reload();
+  await until("saved tax category", async () => (await selected("#tax-category")) === "Pottery");
+  await loadFails("/tax_categories", `${kernel.origin}${productPath}`, "Could not load tax and delivery options. Retry to change them.");
+  await until("tax options again", () => page.exists("#tax-category"));
+  await as(["read_products", "read_settings"]);
+  await page.reload();
+  await until("read-only tax category", () => page.eval(() => document.querySelector("#tax-category")?.disabled));
+  await as(["read_products", "write_products"]);
+  page.requests.length = 0;
+  await page.reload();
+  await until("editor", () => page.exists("#name"));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/tax_categories")), false);
+  await page.rewriting(null);
+
+  step("typed order totals");
+  const place = async (code) => {
+    const cart = await api("POST", "/store/carts", shopper, {});
+    const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+    const path = `/store/carts/${cart.id}`;
+    await api("POST", `${path}/items`, guest, { variant_id: variant, quantity: 1 });
+    await api("PATCH", path, guest, {
+      email: "tax@example.com",
+      delivery_method_id: method,
+      shipping_address: { first_name: "Tia", last_name: "Buyer", address1: "4 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+    });
+    if (code) await api("POST", `${path}/discount_codes`, guest, { code });
+    const pay = await api("GET", `${path}/payment_methods`, guest);
+    await api("POST", `${path}/payments`, guest, { payment_method_id: pay.data[0].id });
+    const ready = await api("GET", path, guest);
+    return (await api("POST", `${path}/complete`, guest, { expected_total: ready.total })).order;
+  };
+  const totals = 'section[aria-label="Totals"]';
+  const shown = () => page.eval((totals) => [...document.querySelectorAll(`${totals} dl > div`)].map((d) => [d.querySelector("dt").innerText, d.querySelector("dd").innerText]), totals);
+  const cents = (text) => {
+    const value = Math.round(Number(text.replace(/[^0-9.]/g, "")) * 100);
+    return text.startsWith("−") ? -value : value;
+  };
+  const addsUp = async () => {
+    const rows = await shown();
+    const at = rows.findIndex(([label]) => label === "Total");
+    assert.equal(rows.slice(0, at).reduce((sum, [, amount]) => sum + cents(amount), 0), cents(rows[at][1]), JSON.stringify(rows));
+    return rows;
+  };
+  const order = await place("welcome10");
+  await api("POST", `/admin/orders/${order.id}/fees`, staff, { label: "Handling", amount: { amount: "1.50" } });
+  await page.goto(`${base}/orders/${order.id}`);
+  await page.see("Sales 10%");
+  await page.see("Amount due");
+  const rows = await addsUp();
+  assert.deepEqual(rows.map(([label]) => label), ["Subtotal", "Promotion (Welcome)", "Handling", "Sales 10%", "Total", "Amount due"]);
+  assert.equal(rows[1][1], "−USD 3.60");
+  assert.equal(rows.at(-1)[1], "USD 1.50");
+  await checkLayouts("order-totals");
+  await page.rewriting((req, body) => (req.url.endsWith(`/orders/${order.id}`)
+    ? { ...body, fees: body.fees.map((f) => ({ ...f, label: "y".repeat(80) })) }
+    : null));
+  await page.reload();
+  await page.see("y".repeat(80));
+  await checkLayouts("long-totals");
+  await page.rewriting(null);
+
+  await page.goto(`${base}/promotions/${coupon.id}`);
+  await page.see(used);
+  await page.see("1 / 50");
+  assert.equal(await page.disabled("Delete promotion"), undefined);
+  await checkLayouts("promotion-used");
+
+  await page.goto(taxes);
+  await page.click("Prices include tax");
+  await page.click("Save tax mode");
+  await page.see("Tax mode saved.");
+  assert.equal((await market()).tax_inclusive, true);
+  const inclusive = await place();
+  await page.goto(`${base}/orders/${inclusive.id}`);
+  await page.see(`Includes USD ${inclusive.included_tax_total} tax`);
+  assert.ok(!(await addsUp()).some(([label]) => label.startsWith("Sales")));
+  await checkLayouts("order-inclusive");
+
+  step("tax permissions and errors");
+  await as(["read_settings"]);
+  await page.goto(`${taxes}?tax_rate=new`);
+  await page.see("Sales");
+  await page.see("Prices include tax");
+  const reader = await page.text();
+  assert.ok(!reader.includes("Create tax") && !reader.includes("Save tax mode"));
+  await page.click("Sales");
+  await until("read-only rate", () => page.exists('section[aria-label="Tax rate"] dl'));
+  assert.equal(await page.exists("#tax-rate-name"), false);
+  await checkLayouts("tax-rate-read-only");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/tax_categories") ? { ...body, data: [] } : null));
+  await page.goto(taxes);
+  await page.see("No tax categories yet");
+  await checkLayouts("tax-categories-empty");
+  await page.rewriting(null);
+  await loadFails("/markets", taxes, "Could not load the tax mode. Retry to view it.");
+  await loadFails("/tax_rates", taxes, "Could not load tax rates. Retry to view them.");
+  await loadFails("/tax_categories", taxes, "Could not load tax categories. Retry to view them.");
+  await loadFails(`/tax_rates/${rate.id}`, `${taxes}?tax_rate=${rate.id}`, "Could not load this tax rate. Retry, or return to taxes.");
+  await loadFails(`/tax_categories/${ceramics.id}`, `${taxes}?tax_category=${ceramics.id}`, "Could not load this tax category. Retry, or return to taxes.");
+
+  step("delete tax setup");
+  const extra = await api("POST", "/admin/tax_rates", staff, { name: "Extra", rate: "0.01" });
+  await page.goto(`${taxes}?tax_rate=${extra.id}`);
+  await remove("Delete tax rate", "New orders will stop using this tax rate. Existing orders keep their tax.");
+  await page.see("Tax rate deleted.");
+  await page.gone("Extra");
+  await page.click("Pottery");
+  await remove("Delete tax category", "This deletes the category and its tax rates. Products using it fall back to the default category.");
+  await page.see("Tax category deleted.");
+  await page.see("No tax rates yet");
+  assert.equal((await api("GET", `/admin/products/${productId}`, staff)).tax_category_id, null);
+  await page.click("Back to settings");
+  await page.click("Taxes", "main");
+  await page.see("No tax rates yet");
 }
