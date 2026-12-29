@@ -1126,6 +1126,8 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await page.click("Fulfill items", ".page-header");
   await until("form", () => page.exists(form));
   await api("POST", `/admin/orders/${other.id}/fulfillments/${rest.id}/fulfill`, staff, { tracking_number: "OTHER" });
+  // A repeat without tracking counts as the same shipment, so this one names another.
+  await page.fill("#tracking-number", "MINE");
   await page.click("Fulfill items", form);
   await page.see("This fulfillment changed since you opened it. Its current status is shown.");
   await badge("fulfilled");
