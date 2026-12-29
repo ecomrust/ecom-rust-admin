@@ -700,3 +700,32 @@ fn held_payment_writes_name_their_action() {
     assert!(!PaymentAction::Refund.allowed(&perms(&["write_payments"])));
     assert!(PaymentAction::Void.allowed(&perms(&["write_payments"])));
 }
+
+#[test]
+fn refused_payment_writes_always_show_a_message() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "refund_amount_exceeds_balance", "message": "no",
+            "fields": { "amount": ["is more than the remaining balance"] } } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    Owner::new().with(|| {
+        let form = AmountForm::new();
+        let card = RwSignal::new(None);
+        assert!(!form.refuse(PaymentAction::Refund, &err, false, card));
+        assert_eq!(card.get_untracked().as_deref(), Some(t("refund.exceeds")));
+        assert_eq!(form.error.get_untracked(), None);
+
+        card.set(None);
+        assert!(form.refuse(PaymentAction::Refund, &err, true, card));
+        assert_eq!(form.errors.get_untracked()["amount"], t("refund.exceeds"));
+        assert_eq!(
+            form.error.get_untracked().as_deref(),
+            Some(t("refund.issue_error"))
+        );
+        assert_eq!(card.get_untracked(), None);
+    });
+}

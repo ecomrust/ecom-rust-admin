@@ -1235,6 +1235,22 @@ async function payments({ store, base, orders: [order, other] }) {
   assert.equal(await page.disabled("Void payment"), undefined);
   await checkLayouts("refunds");
 
+  await page.intercepting((req) => (req.method === "POST" && req.url.endsWith("/refunds")
+    ? { status: 502, body: {} }
+    : null));
+  await page.click("Issue refund", card);
+  await page.fill("#payment-amount", "20");
+  await page.click("Issue refund", refund);
+  await page.click("Issue refund", "dialog[open]");
+  await page.see("Issue refund (USD 20.00) could not be confirmed.");
+  await page.intercepting(null);
+  await api("POST", `/admin/orders/${order.id}/refunds`, staff, { payment_id: (await payment()).id, amount: "10.00" });
+  await page.click("Retry refund", card);
+  await page.click("Issue refund", "dialog[open]");
+  await until("refusal on the card", () => page.eval((card) => document.querySelector(`${card} [role=alert]`)?.innerText === "The refund is more than the remaining balance. Enter a smaller amount.", card));
+  assert.equal(await page.disabled("Retry refund"), undefined);
+  await checkLayouts("retry-refused");
+
   const left = (await payment()).refundable_amount;
   await page.click("Issue refund", card);
   await page.see(`Up to USD ${left} can be refunded.`);
@@ -1261,8 +1277,8 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.click("Issue refund", "dialog[open]");
   await page.see("Refund issued.");
   assert.equal(await page.disabled("Retry refund"), undefined);
-  assert.equal((await refunds()).length, 3);
-  await until("three refunds", () => page.eval(() => document.querySelectorAll('section[aria-label="Refunds"] tbody tr').length === 3));
+  assert.equal((await refunds()).length, 4);
+  await until("four refunds", () => page.eval(() => document.querySelectorAll('section[aria-label="Refunds"] tbody tr').length === 4));
   assert.equal(await page.disabled("Issue refund"), undefined);
 
   step("void payment");

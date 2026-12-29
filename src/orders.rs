@@ -1607,6 +1607,29 @@ impl AmountForm {
             })
             .ok()
     }
+
+    /// Shows a failed write on this form when `open` and the amount was refused,
+    /// otherwise on `card`. Returns whether the form stays open.
+    pub fn refuse(
+        self,
+        action: PaymentAction,
+        err: &ClientError,
+        open: bool,
+        card: RwSignal<Option<String>>,
+    ) -> bool {
+        let mut fields = field_errors(err);
+        if err.code() == "refund_amount_exceeds_balance" {
+            fields.insert("amount".into(), t("refund.exceeds").into());
+        }
+        if open && action != PaymentAction::Void && fields.contains_key("amount") {
+            self.errors.set(fields);
+            self.error
+                .set(Some(known_error(err, &[], action.failure(), &["amount"])));
+            return true;
+        }
+        card.set(Some(payment_error(err, action.failure(), &[])));
+        false
+    }
 }
 
 impl Default for AmountForm {
@@ -1710,23 +1733,12 @@ impl Billing {
                     (message, false) => self.notice.set(Some(message.into())),
                 },
                 Err(err) => {
-                    let mut fields = field_errors(&err);
-                    if err.code() == "refund_amount_exceeds_balance" {
-                        fields.insert("amount".into(), t("refund.exceeds").into());
-                    }
-                    if still && action != PaymentAction::Void && fields.contains_key("amount") {
-                        keep = true;
-                        self.form.errors.set(fields);
-                        self.form.error.set(Some(known_error(
-                            &err,
-                            &[],
-                            action.failure(),
-                            &["amount"],
-                        )));
-                    } else {
-                        self.error
-                            .set(Some(payment_error(&err, action.failure(), &[])));
-                    }
+                    let open = still
+                        && self.panel.with_untracked(|p| {
+                            p.as_ref()
+                                .is_some_and(|(a, id)| *a == action && *id == payment)
+                        });
+                    keep = self.form.refuse(action, &err, open, self.error);
                 }
             }
             if keep {
