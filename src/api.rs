@@ -25,6 +25,31 @@ pub async fn list<T: DeserializeOwned>(
     Ok(api.get::<List<T>>(path).await?.data)
 }
 
+/// One page of a cursor-paged list.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Page<T> {
+    pub data: Vec<T>,
+    #[serde(default)]
+    pub meta: Meta,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Meta {
+    pub next_cursor: Option<String>,
+}
+
+/// The path of one 25-row page, leaving out blank parameters.
+pub fn page_path(path: &str, params: &[(&str, &str)], cursor: Option<&str>) -> String {
+    let mut out = format!("{path}?limit=25");
+    for (key, value) in params.iter().copied().chain(cursor.map(|c| ("cursor", c))) {
+        let value = value.trim();
+        if !value.is_empty() {
+            out.push_str(&format!("&{key}={}", encode(value)));
+        }
+    }
+    out
+}
+
 /// One write to the Admin API.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {

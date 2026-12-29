@@ -106,6 +106,15 @@ impl<T: Send + Sync + 'static> Load<T> {
         self.attempt.try_update(|n| *n += 1);
     }
 
+    /// Reloads a paged list from its first page.
+    pub fn restart(&self, cursor: RwSignal<Option<String>>) {
+        if cursor.try_with_untracked(Option::is_some) == Some(true) {
+            cursor.try_set(None);
+        } else {
+            self.reload();
+        }
+    }
+
     /// Renders `view` once loaded, with the shared skeleton and error states.
     pub fn view<V: IntoView + 'static>(
         self,
@@ -129,6 +138,204 @@ impl<T: Send + Sync + 'static> Load<T> {
             .into_any(),
             Some(Ok(value)) => view(value).into_any(),
         }
+    }
+
+    /// Like [`Load::view`], with the element's own loading and error copy.
+    pub fn view_as<V: IntoView + 'static>(
+        self,
+        columns: Option<usize>,
+        loading: &'static str,
+        error: &'static str,
+        view: impl Fn(T) -> V + Send + Sync + 'static,
+    ) -> impl IntoView
+    where
+        T: Clone,
+    {
+        self.render(columns, loading, error, false, view)
+    }
+
+    /// Like [`Load::view_as`] for one record, showing not-found when it is missing.
+    pub fn record_as<V: IntoView + 'static>(
+        self,
+        loading: &'static str,
+        error: &'static str,
+        view: impl Fn(T) -> V + Send + Sync + 'static,
+    ) -> impl IntoView
+    where
+        T: Clone,
+    {
+        self.render(None, loading, error, true, view)
+    }
+
+    fn render<V: IntoView + 'static>(
+        self,
+        columns: Option<usize>,
+        loading: &'static str,
+        error: &'static str,
+        record: bool,
+        view: impl Fn(T) -> V + Send + Sync + 'static,
+    ) -> impl IntoView
+    where
+        T: Clone,
+    {
+        move || match self.state.get() {
+            None => {
+                let placeholder = match columns {
+                    Some(columns) => view! { <TableSkeleton columns=columns/> }.into_any(),
+                    None => view! {
+                        <div class="eu-card">
+                            <Skeleton/>
+                            <Skeleton/>
+                            <Skeleton/>
+                        </div>
+                    }
+                    .into_any(),
+                };
+                view! {
+                    <div class="stack tight" role="status" aria-busy="true" aria-label=loading>
+                        <p class="eu-label">{loading}</p>
+                        <div aria-hidden="true">{placeholder}</div>
+                    </div>
+                }
+                .into_any()
+            }
+            // A malformed id in the address is answered with 400.
+            Some(Err(err)) if record && matches!(err.status(), Some(400 | 404)) => {
+                view! { <p class="eu-empty">{t("common.not_found")}</p> }.into_any()
+            }
+            Some(Err(_)) => view! {
+                <ErrorState message=error on_retry=Callback::new(move |()| self.reload())/>
+            }
+            .into_any(),
+            Some(Ok(value)) => view(value).into_any(),
+        }
+    }
+}
+
+/// Moves through a cursor-paged list.
+#[component]
+pub fn Pager(cursor: RwSignal<Option<String>>, next: Option<String>) -> impl IntoView {
+    let paged = cursor.with_untracked(Option::is_some);
+    (paged || next.is_some()).then(|| {
+        view! {
+            <div class="actions" role="group" aria-label=t("pager.label")>
+                {paged.then(|| view! {
+                    <ecom_ui::Button
+                        variant=ecom_ui::ButtonVariant::Outline
+                        on_click=Callback::new(move |_| cursor.set(None))
+                    >
+                        {t("pager.first")}
+                    </ecom_ui::Button>
+                })}
+                {next.map(|next| view! {
+                    <ecom_ui::Button
+                        variant=ecom_ui::ButtonVariant::Outline
+                        on_click=Callback::new(move |_| cursor.set(Some(next.clone())))
+                    >
+                        {t("pager.next")}
+                    </ecom_ui::Button>
+                })}
+            </div>
+        }
+    })
+}
+
+/// A labelled native select over `(value, label)` options.
+#[component]
+pub fn Select(
+    id: &'static str,
+    label: &'static str,
+    value: RwSignal<String>,
+    #[prop(into)] options: Signal<Vec<(String, String)>>,
+    blank: &'static str,
+    #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional, into)] error: Signal<Option<String>>,
+    #[prop(optional)] on_change: Option<Callback<()>>,
+) -> impl IntoView {
+    view! {
+        <Field id=id label=label error=error>
+            <select
+                class="eu-input"
+                id=id
+                disabled=move || disabled.get()
+                aria-invalid=move || error.with(Option::is_some).then_some("true")
+                aria-describedby=move || error.with(Option::is_some).then(|| format!("{id}-error"))
+                on:change=move |event| {
+                    value.set(event_target_value(&event));
+                    if let Some(on_change) = on_change {
+                        on_change.run(());
+                    }
+                }
+            >
+                <option value="" prop:selected=move || value.with(String::is_empty)>{blank}</option>
+                {move || {
+                    options
+                        .get()
+                        .into_iter()
+                        .map(|(key, name)| {
+                            let own = key.clone();
+                            view! {
+                                <option value=key prop:selected=move || value.with(|v| *v == own)>
+                                    {name}
+                                </option>
+                            }
+                        })
+                        .collect_view()
+                }}
+            </select>
+        </Field>
+    }
+}
+
+/// A labelled radio group over `(value, label)` choices.
+#[component]
+pub fn Choices(
+    name: &'static str,
+    legend: &'static str,
+    value: RwSignal<&'static str>,
+    choices: Vec<(&'static str, &'static str)>,
+    #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional, into)] error: Signal<Option<String>>,
+) -> impl IntoView {
+    view! {
+        <fieldset
+            class="plain"
+            disabled=move || disabled.get()
+            aria-invalid=move || error.with(Option::is_some).then_some("true")
+            aria-describedby=move || error.with(Option::is_some).then(|| format!("{name}-error"))
+        >
+            <legend class="small">{legend}</legend>
+            <div class="checks">
+                {choices
+                    .into_iter()
+                    .map(|(choice, label)| {
+                        view! {
+                            <label class="check">
+                                <input
+                                    type="radio"
+                                    name=name
+                                    value=choice
+                                    prop:checked=move || value.get() == choice
+                                    on:change=move |_| value.set(choice)
+                                />
+                                <span>{label}</span>
+                            </label>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+            {move || {
+                error
+                    .get()
+                    .map(|message| {
+                        view! {
+                            <p class="eu-field-error" id=format!("{name}-error") role="alert">
+                                {message}
+                            </p>
+                        }
+                    })
+            }}
+        </fieldset>
     }
 }
 
@@ -173,8 +380,21 @@ pub fn Banner(
 
 #[component]
 pub fn Badge(#[prop(into)] status: String) -> impl IntoView {
-    let tone =
-        matches!(status.as_str(), "active" | "placed" | "completed" | "paid").then_some("success");
+    let tone = matches!(
+        status.as_str(),
+        "active"
+            | "placed"
+            | "completed"
+            | "paid"
+            | "shipped"
+            | "fulfilled"
+            | "delivered"
+            | "received"
+            | "refunded"
+            | "sent"
+            | "succeeded"
+    )
+    .then_some("success");
     view! { <span class="eu-badge" data-tone=tone>{status}</span> }
 }
 

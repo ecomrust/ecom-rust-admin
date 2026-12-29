@@ -89,17 +89,18 @@ async function checkLayouts(screen, capture = {}) {
   await page.viewport(1280, 900);
 }
 
-async function loadFails(pattern, path) {
+async function loadFails(pattern, path, message = loadError) {
   await page.intercepting((req) =>
     req.method === "GET" && new URL(req.url).pathname.endsWith(pattern)
       ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
       : null,
   );
   await page.goto(path);
-  await page.see(loadError);
+  await page.see(message);
+  if (message !== loadError) await checkLayouts("load-error");
   await page.intercepting(null);
   await page.click("Retry load");
-  await page.gone(loadError);
+  await page.gone(message);
 }
 
 async function run() {
@@ -167,6 +168,21 @@ async function run() {
   await page.key("Enter");
   await page.see("No categories yet");
   assert.equal(await page.path(), `/admin/${store}/products/categories`);
+
+  step("inventory empty");
+  await page.click("Inventory", "nav");
+  await page.see("No stock levels yet");
+  await page.see("Add a stock level for a variant at a location to start tracking it.");
+  await checkLayouts("inventory-empty");
+  await page.click("Transfers", "nav");
+  await page.see("No transfers yet");
+  await page.click("Create transfer");
+  await page.see("Add another stock location before creating a transfer.");
+  await checkLayouts("transfers-empty");
+  await page.click("Close form");
+  await page.gone("Add another stock location before creating a transfer.");
+  await page.click("Categories", "nav");
+  await page.see("No categories yet");
 
   step("categories");
   await checkLayouts("categories-empty");
@@ -436,6 +452,10 @@ async function run() {
   await page.click("Copy order number");
   await page.see("Copied");
 
+  await inventory({ store, base, productPath, order, shopper });
+  await page.goto(orderUrl);
+  await page.see("Pay later");
+
   step("payments in flight");
   const processing = (unknown) => (req, body) => {
     if (req.url.endsWith("/orders")) return { data: body.data.map((o) => ({ ...o, status: "draft", payment_status: "processing", completed_at: null })) };
@@ -532,4 +552,257 @@ async function run() {
   await page.see("Sign in to admin");
   await page.goto(orderUrl);
   await page.see("Sign in to admin");
+}
+
+async function inventory({ store, base, productPath, order, shopper }) {
+  const session = await api("POST", "/admin/auth/login", {}, { email, password });
+  const staff = { authorization: `Bearer ${session.access_token}`, "x-ecom-store-id": store };
+  const home = (await api("GET", "/admin/stock_locations", staff)).data[0];
+  const outlet = await api("POST", "/admin/stock_locations", staff, { name: "Outlet" });
+  const levels = async () => (await api("GET", "/admin/stock_levels", staff)).data;
+  const levelOf = async (sku, at) => (await levels()).find((l) => l.variant_sku === sku && l.stock_location_id === at.id);
+  const main = await levelOf("MUG-01", home);
+  const counter = (label) => page.eval((label) => [...document.querySelectorAll(".counters > div")].find((d) => d.querySelector("dt").innerText === label)?.querySelector("dd").innerText, label);
+  const status = (want) => until(`status ${want}`, () => page.eval((want) => document.querySelector(".page-header .eu-badge")?.innerText === want, want));
+  const variant = "Stoneware Mug (Size: S)\nMUG-01";
+  const focused = (id) => until(`focus on ${id}`, () => page.eval((id) => document.activeElement?.id === id, id));
+
+  step("inventory list");
+  await page.goto(`${kernel.origin}${productPath}`);
+  await page.click("Manage stock in inventory");
+  await page.see("MUG-01");
+  await checkLayouts("inventory", { desktop: true, mobile: true });
+  await page.fill("#search", "nothing");
+  await page.click("Search stock");
+  await page.see("No matches for this search");
+  await page.fill("#search", "MUG-01");
+  await page.key("Enter");
+  await page.see("MUG-01");
+  await page.choose("#location-filter", "Outlet");
+  await page.see("No matches for this search");
+  await page.choose("#location-filter", "All locations");
+  await page.see("MUG-01");
+  await page.fill("#search", "");
+  await page.key("Enter");
+
+  step("add stock level");
+  await page.click("Add stock level");
+  await page.see("Choose a variant and a location, then enter how many units are on hand.");
+  await page.click("Add stock level", "form");
+  await page.see("Choose a variant.");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/variants") && !req.url.includes("cursor=")
+    ? { data: body.data.slice(0, 1), meta: { next_cursor: body.data[0].id, has_more: true } }
+    : null));
+  await page.fill("#level-variant", "Stoneware");
+  await page.click("Next page", 'form[aria-label="Add stock level"]');
+  await until("later matches", () => page.eval(() => document.querySelector(".picks")?.innerText.includes("MUG-02")));
+  await page.fill("#level-variant", "MUG-01");
+  await until("first page again", () => page.eval(() => document.querySelector(".picks")?.innerText.includes("MUG-01")));
+  await page.rewriting(null);
+  await page.click(variant);
+  await focused("level-count");
+  await page.choose("#level-location", home.name);
+  await page.fill("#level-count", "3");
+  await page.click("Add stock level", "form");
+  await page.see("This variant already has stock at that location. Open it to adjust stock.");
+  await checkLayouts("add-level");
+  await page.choose("#level-location", "Outlet");
+  await page.click("Add stock level", "form");
+  await page.see("Stock level saved.");
+  assert.equal((await levelOf("MUG-01", outlet)).count_on_hand, 3);
+
+  step("stock level detail");
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+  await api("POST", `/store/carts/${cart.id}/items`, guest, { variant_id: main.variant_id, quantity: 1 });
+  await api("PATCH", `/store/carts/${cart.id}`, guest, { email: "holder@example.com" });
+  const levelUrl = `${base}/inventory?level=${main.id}`;
+  await page.goto(levelUrl);
+  await page.see("Copy cart ID");
+  await page.see("Unreserved");
+  await page.see(order.number);
+  await page.see("Allocated");
+  await checkLayouts("stock-level", { desktop: true, mobile: true });
+  await page.click("Adjust stock");
+  await page.see("Enter the change or the counted units. Each change is added to the movement ledger.");
+  await page.fill("#stock-amount", "-100");
+  await page.see("On hand goes from 12 to -88.");
+  await page.fill("#stock-reason", "damaged");
+  await page.click("Adjust stock", "form");
+  await page.see("On-hand stock cannot go below zero. Enter a smaller reduction.");
+  await checkLayouts("stock-change");
+  await page.fill("#stock-amount", "3");
+  await page.see("On hand goes from 12 to 15.");
+  await page.fill("#stock-reason", "found in back room");
+  await page.click("Adjust stock", "form");
+  await page.see("Stock level saved.");
+  await until("adjusted", async () => (await counter("On hand")) === "15");
+  await page.see("found in back room");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/stock_movements") && !req.url.includes("cursor=")
+    ? { ...body, meta: { next_cursor: body.data[0].id, has_more: true } }
+    : null));
+  await page.reload();
+  const ledger = 'section[aria-label="Movement ledger"]';
+  await page.click("Next page", ledger);
+  await page.see("First page");
+  await page.click("Adjust stock");
+  await page.click("Record recount");
+  await page.fill("#stock-amount", "14");
+  await page.see("On hand goes from 15 to 14.");
+  await page.click("Record recount", "form .actions");
+  await until("recounted", async () => (await counter("On hand")) === "14");
+  await page.see("recount");
+  await page.gone("First page");
+  await page.rewriting(null);
+
+  step("create transfer");
+  await page.click("Create transfer");
+  await page.see("Choose where this stock goes. The selected variant is added to the transfer.");
+  assert.equal(await page.value("#transfer-source"), home.id);
+  assert.equal(await page.value("#transfer-destination"), outlet.id);
+  await page.choose("#transfer-destination", home.name);
+  await page.click("Create transfer", "form");
+  await page.see("Choose two different locations.");
+  await page.choose("#transfer-destination", "Outlet");
+  await checkLayouts("create-transfer");
+  await page.click("Create transfer", "form");
+  await page.see("This transfer has not moved any stock yet");
+  await page.see("Transfer saved.");
+  await until("created flag dropped", async () => !(await page.path()).includes("?"));
+  const item = `#item-${main.variant_id}`;
+  assert.equal(await page.value(item), "1");
+  await page.fill("#transfer-variant", "MUG-01");
+  await page.click(variant);
+  await page.see("This variant is already on the transfer. Change its quantity instead.");
+  await page.fill("#transfer-variant", "MUG-02");
+  await page.click("Stoneware Mug (Size: Medium)\nMUG-02");
+  await until("second item", () => page.eval(() => document.querySelectorAll("li.variant").length === 2));
+  await until("focus on new item", () => page.eval(() => document.activeElement?.closest("li.variant") === document.querySelectorAll("li.variant")[1]));
+  await page.click("Remove item Stoneware Mug (Size: Medium)");
+  await until("one item", () => page.eval(() => document.querySelectorAll("li.variant").length === 1));
+  await page.fill(item, "0");
+  await page.click("Save transfer items");
+  await page.see("Enter a whole number of one or more.");
+  await page.fill(item, "40");
+  await page.click("Save transfer items");
+  await page.see("Transfer saved.");
+  await page.fill(item, "50");
+  await page.click("Mark in transit");
+  await page.see("The source location does not have enough stock. Lower the quantity or add stock there.");
+  await page.see("0 / 50");
+  await checkLayouts("transfer-draft", { desktop: true });
+
+  step("ship and receive transfer");
+  await page.fill(item, "4");
+  await page.click("Mark in transit");
+  await status("in_transit");
+  assert.equal((await levelOf("MUG-01", home)).count_on_hand, 10);
+  await page.click("Receive transfer");
+  await page.see("Enter how many units arrived for each item.");
+  const receive = 'input[id^="receive-"]';
+  assert.equal(await page.value(receive), "4");
+  await checkLayouts("receive-transfer", { mobile: true });
+  await page.fill(receive, "40");
+  await page.see("This is more than is outstanding.");
+  await page.fill(receive, "1");
+  await page.gone("This is more than is outstanding.");
+  await page.click("Receive transfer", "form");
+  await status("partially_received");
+  await page.click("Receive transfer");
+  await until("outstanding", async () => (await page.value(receive)) === "3");
+  await page.click("Receive transfer", "form");
+  await status("received");
+  assert.equal((await levelOf("MUG-01", outlet)).count_on_hand, 7);
+  assert.ok(!(await page.text()).includes("Outstanding"));
+  const doneUrl = `${kernel.origin}${await page.path()}`;
+
+  step("cancel and delete transfers");
+  const draft = () => api("POST", "/admin/stock_transfers", staff, {
+    source_location_id: home.id, destination_location_id: outlet.id,
+    items: [{ variant_id: main.variant_id, quantity_shipped: 2 }],
+  });
+  const moving = await draft();
+  await api("POST", `/admin/stock_transfers/${moving.id}/mark_in_transit`, staff, {});
+  await page.goto(`${base}/transfers/${moving.id}`);
+  await page.click("Cancel transfer");
+  await page.see("Choose what happens to the units still in transit.");
+  await page.click("Cancel transfer", "form");
+  await until("outcome error", () => page.exists("#on-in-transit-error"));
+  await page.click("Restock at source");
+  await checkLayouts("cancel-transfer");
+  await page.click("Cancel transfer", "form");
+  await page.see("Stock still in transit will be restocked at the source. This cannot be undone.");
+  await page.click("Keep transfer", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await page.click("Cancel transfer", "form");
+  await page.click("Cancel transfer", "dialog[open]");
+  await status("canceled");
+  assert.equal((await levelOf("MUG-01", home)).count_on_hand, 10);
+
+  const raced = await draft();
+  await api("POST", `/admin/stock_transfers/${raced.id}/mark_in_transit`, staff, {});
+  await page.goto(`${base}/transfers/${raced.id}`);
+  await status("in_transit");
+  await api("POST", `/admin/stock_transfers/${raced.id}/cancel`, staff, { on_in_transit: "restock" });
+  await page.click("Receive transfer");
+  await status("canceled");
+  await page.see("This record can no longer be edited. Reload it to see its current status.");
+  assert.equal(await page.exists(receive), false);
+
+  const spare = await draft();
+  await page.goto(`${base}/transfers/${spare.id}`);
+  await page.click("Delete transfer");
+  await page.see("This draft transfer and its items will be deleted.");
+  await page.click("Delete transfer", "dialog[open]");
+  await page.see("Transfer deleted.");
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
+  await page.see(moving.number);
+  await checkLayouts("transfers");
+
+  step("inventory ledger and removal");
+  await page.goto(levelUrl);
+  await page.see("Shipped");
+  await page.see("Received");
+  const atOutlet = await levelOf("MUG-01", outlet);
+  await page.goto(`${base}/inventory?level=${atOutlet.id}`);
+  await page.see("No active reservations");
+  await page.click("Remove stock level");
+  await page.see("Removing this stock level stops tracking this variant here and releases its reservations.");
+  await page.click("Remove stock level", "dialog[open]");
+  await page.see("Stock level removed.");
+  assert.equal(await levelOf("MUG-01", outlet), undefined);
+
+  step("inventory permissions and errors");
+  page.requests.length = 0;
+  await page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions: ["read_stock", "write_stock"] } : null));
+  await page.goto(`${base}/inventory`);
+  await page.see("MUG-01");
+  assert.ok(!(await page.text()).includes("Add stock level"));
+  await page.goto(`${base}/inventory?new`);
+  await page.see("Searching variants needs permission to read products.");
+  assert.equal(page.requests.some((r) => r.url.includes("/variants")), false);
+  await page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions: ["read_stock"] } : null));
+  await page.goto(levelUrl);
+  await page.see("Movement ledger");
+  assert.equal(await page.disabled("Adjust stock"), undefined);
+  assert.equal(await page.disabled("Remove stock level"), undefined);
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/stock_levels") && !req.url.includes("cursor=")
+    ? { ...body, meta: { next_cursor: body.data[0].id, has_more: true } }
+    : null));
+  await page.goto(`${base}/inventory`);
+  await page.click("Next page");
+  await page.gone("MUG-01");
+  await page.click("First page");
+  await page.see("MUG-01");
+  await page.rewriting(null);
+  await loadFails("/stock_levels", `${base}/inventory`, "Could not load stock levels. Retry, or sign in again if your session expired.");
+  await loadFails(`/stock_levels/${main.id}`, levelUrl, "Could not load this stock level. Retry, or return to inventory.");
+  await loadFails("/stock_movements", levelUrl, "Could not load the movement ledger. Retry to see recent changes.");
+  await loadFails("/stock_reservations", levelUrl, "Could not load reservations. Retry to see held units.");
+  await loadFails("/stock_transfers", `${base}/transfers`, "Could not load transfers. Retry, or sign in again if your session expired.");
+  await loadFails(`/stock_transfers/${moving.id}`, `${base}/transfers/${moving.id}`, "Could not load this transfer. Retry, or return to transfers.");
+  await page.goto(`${base}/transfers/00000000-0000-7000-8000-000000000000`);
+  await page.see("This page does not exist.");
+  await page.goto(doneUrl);
+  await status("received");
 }

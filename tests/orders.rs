@@ -164,4 +164,7 @@ fn navigation_follows_permission_keys() {
     assert_eq!(keys(&["read_orders"]), ["orders"]);
     assert_eq!(keys(&["read_products"]), ["products"]);
     assert!(keys(&[]).is_empty());
+    let stock = navigation(&perms(&["read_stock"]));
+    assert_eq!(stock[0].key, "inventory");
+    assert_eq!(stock[0].children[0].path, "transfers");
 }
