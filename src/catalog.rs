@@ -1,9 +1,9 @@
 //! Category and option type screens.
 
+use crate::ui::spawn_write;
 use ecom_dashboard_core::{ClientError, RouteCtx, StoreClient};
 use ecom_ui::{Button, ButtonVariant, Table, TextField};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use leptos_router::hooks::use_location;
 use serde_json::{Value, json};
 
@@ -105,7 +105,7 @@ pub fn categories_page(ctx: RouteCtx) -> impl IntoView {
                         return;
                     }
                     busy.set(true);
-                    spawn_local(async move {
+                    spawn_write(async move {
                         let saved = form.submit(&api.get_value()).await;
                         if busy.is_disposed() {
                             return;
@@ -113,18 +113,21 @@ pub fn categories_page(ctx: RouteCtx) -> impl IntoView {
                         busy.set(false);
                         if saved {
                             list.reload();
-                            close.with_value(|close| close());
+                            if creating.get_untracked() {
+                                close.with_value(|close| close());
+                            }
                         }
                     });
                 }
             >
                 <h2>{t("categories.create")}</h2>
                 <Banner message=form.error/>
-                <TextField id="category-name" label=t("categories.name") value=form.name required=true error=error_for(form.errors, "name")/>
+                <TextField id="category-name" label=t("categories.name") value=form.name required=true disabled=busy error=error_for(form.errors, "name")/>
                 <Field id="category-parent" label=t("categories.parent") error=parent_error>
                     <select
                         class="eu-input"
                         id="category-parent"
+                        disabled=move || busy.get()
                         aria-invalid=move || parent_error.with(Option::is_some).then_some("true")
                         aria-describedby=move || parent_error.with(Option::is_some).then_some("category-parent-error")
                         on:change=move |event| form.parent.set(event_target_value(&event))
@@ -142,7 +145,9 @@ pub fn categories_page(ctx: RouteCtx) -> impl IntoView {
                     </select>
                 </Field>
                 <div class="actions">
-                    <LinkButton href=here.clone() label=t("common.close_form") outline=true/>
+                    <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| close.with_value(|close| close()))>
+                        {t("common.close_form")}
+                    </Button>
                     <Button submit=true loading=busy>{t("categories.create")}</Button>
                 </div>
             </form>
@@ -205,6 +210,7 @@ pub struct OptionForm {
     pub error: RwSignal<Option<String>>,
     next: StoredValue<usize>,
     rows: Rows,
+    opened: StoredValue<u32>,
 }
 
 impl OptionForm {
@@ -217,6 +223,7 @@ impl OptionForm {
             error: RwSignal::new(None),
             next: StoredValue::new(0),
             rows: Rows::here(),
+            opened: StoredValue::new(0),
         }
     }
 
@@ -231,6 +238,7 @@ impl OptionForm {
     }
 
     pub fn open(self, kind: Option<&OptionType>) {
+        self.opened.update_value(|n| *n += 1);
         self.errors.set(Fields::new());
         self.error.set(None);
         self.label
@@ -321,9 +329,14 @@ impl OptionForm {
             )]));
             return false;
         }
-        match call.send::<OptionType>(api).await {
+        let opened = self.opened.get_value();
+        let result = call.send::<OptionType>(api).await;
+        if self.opened.try_get_value() != Some(opened) {
+            return result.is_ok();
+        }
+        match result {
             Ok(_) => {
-                self.editing.try_set(None);
+                self.editing.set(None);
                 true
             }
             Err(err) if err.code() == "option_value_in_use" => {
@@ -358,15 +371,15 @@ pub fn options_page(ctx: RouteCtx) -> impl IntoView {
         api::list::<OptionType>(&api, "/option_types").await
     });
     let form = OptionForm::new();
+    let busy = RwSignal::new(false);
     let open = Memo::new(move |_| form.editing.with(Option::is_some));
     let create = move || {
         view! {
-            <Button on_click=Callback::new(move |_| form.open(None))>{t("options.create")}</Button>
+            <Button disabled=busy on_click=Callback::new(move |_| form.open(None))>{t("options.create")}</Button>
         }
     };
     let shown = header_action(list, writable);
     let api = StoredValue::new(tenant.api.clone());
-    let busy = RwSignal::new(false);
     let value_error = Signal::derive(move || {
         form.errors
             .with(|e| e.get("values").or_else(|| e.get("option_values")).cloned())
@@ -391,7 +404,7 @@ pub fn options_page(ctx: RouteCtx) -> impl IntoView {
                             return;
                         }
                         busy.set(true);
-                        spawn_local(async move {
+                        spawn_write(async move {
                             let saved = form.submit(&api.get_value()).await;
                             if saved {
                                 list.reload();
@@ -402,7 +415,7 @@ pub fn options_page(ctx: RouteCtx) -> impl IntoView {
                 >
                     <h2>{move || if form.editing.get().flatten().is_some() { t("options.edit") } else { t("options.create") }}</h2>
                     <Banner message=form.error/>
-                    <TextField id="option-label" label=t("options.label") value=form.label required=true error=error_for(form.errors, "label")/>
+                    <TextField id="option-label" label=t("options.label") value=form.label required=true disabled=busy error=error_for(form.errors, "label")/>
                     <fieldset class="plain">
                         <legend class="small">{t("options.values")}</legend>
                         <For each=move || form.values.get() key=|row| row.key let(row)>
@@ -413,22 +426,22 @@ pub fn options_page(ctx: RouteCtx) -> impl IntoView {
                                         let n = form.values.with(|rows| rows.iter().position(|r| r.key == row.key).unwrap_or(0) + 1);
                                         format!("{} {n}", t("options.value"))
                                     })
-                                    value=row.label
+                                    disabled=busy value=row.label
                                 />
-                                <Button variant=ButtonVariant::Outline on_click=Callback::new(move |_| form.remove_value(row.key))>
+                                <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| form.remove_value(row.key))>
                                     {t("options.remove_value")}
                                 </Button>
                             </div>
                         </For>
                         {move || value_error.get().map(|e| view! { <p class="eu-field-error" role="alert">{e}</p> })}
                         <div class="actions start">
-                            <Button variant=ButtonVariant::Outline on_click=Callback::new(move |_| form.add_value())>
+                            <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| form.add_value())>
                                 {t("options.add_value")}
                             </Button>
                         </div>
                     </fieldset>
                     <div class="actions">
-                        <Button variant=ButtonVariant::Outline on_click=Callback::new(move |_| form.editing.set(None))>
+                        <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| form.editing.set(None))>
                             {t("common.close_form")}
                         </Button>
                         <Button submit=true loading=busy>{heading}</Button>
@@ -462,7 +475,7 @@ pub fn options_page(ctx: RouteCtx) -> impl IntoView {
                                     let kind = StoredValue::new(kind);
                                     view! {
                                         <td class="row-action" data-name=label>
-                                            <Button variant=ButtonVariant::Outline on_click=Callback::new(move |_| kind.with_value(|k| form.open(Some(k))))>
+                                            <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| kind.with_value(|k| form.open(Some(k))))>
                                                 {t("options.edit")}
                                             </Button>
                                         </td>

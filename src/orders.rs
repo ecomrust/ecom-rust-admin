@@ -1,7 +1,7 @@
+use crate::ui::spawn_write;
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -246,7 +246,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             busy.set(true);
             error.set(None);
             let (api, id) = (api.get_value(), id.get_value());
-            spawn_local(async move {
+            spawn_write(async move {
                 let result = cancel(&api, &id).await;
                 if busy.is_disposed() {
                     return;
@@ -315,7 +315,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                                 {order.fulfillment_status.clone().map(|status| view! { <Badge status=status/> })}
                             </div>
                             <p class="eu-label">{when}</p>
-                            {order.email.clone().map(|email| view! { <p>{email}</p> })}
+                            {order.email.clone().map(|email| view! { <p class="breakable">{email}</p> })}
                         </div>
                         {cancelable.then(|| view! {
                             <div class="actions">

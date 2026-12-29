@@ -196,7 +196,7 @@ class Page {
   async rewrite(params) {
     const { body, base64Encoded } = await this.send("Fetch.getResponseBody", { requestId: params.requestId });
     const text = base64Encoded ? Buffer.from(body, "base64").toString() : body;
-    const next = text ? this.rewriter(params.request, JSON.parse(text)) : null;
+    const next = text ? await this.rewriter(params.request, JSON.parse(text)) : null;
     if (!next) return this.send("Fetch.continueRequest", { requestId: params.requestId });
     await this.send("Fetch.fulfillRequest", {
       requestId: params.requestId,
@@ -220,6 +220,7 @@ class Page {
   }
 
   viewport(width, height) {
+    this.width = width;
     return this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 768 });
   }
 
@@ -279,7 +280,7 @@ class Page {
         if (!root) return null;
         const name = (el) => (el.getAttribute("aria-label") || el.innerText || "").trim();
         const el = [...root.querySelectorAll("a, button, summary, label, input[type=checkbox]")].find(
-          (el) => name(el) === label && !el.disabled && el.getClientRects().length,
+          (el) => name(el) === label && !el.matches(":disabled") && el.getClientRects().length,
         );
         if (!el) return null;
         el.scrollIntoView({ block: "center" });
@@ -354,7 +355,8 @@ class Page {
   }
 
   async fits() {
-    const overflow = await this.eval(() => document.documentElement.scrollWidth - window.innerWidth);
+    // Mobile browsers widen innerWidth with overflowing content, so compare to the requested width.
+    const overflow = (await this.eval(() => document.documentElement.scrollWidth)) - this.width;
     if (overflow > 0) throw new Error(`${await this.path()} overflows the viewport by ${overflow}px`);
   }
 

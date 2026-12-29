@@ -207,6 +207,7 @@ textarea.eu-input {
 }
 
 fieldset.plain:where(:not(.editor)) {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--eu-space-2);
   margin: 0;
@@ -216,6 +217,8 @@ fieldset.plain:where(:not(.editor)) {
 }
 
 legend.small {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
   padding: 0;
   margin-block-end: var(--eu-space-2);
   font-size: var(--eu-text-sm);
@@ -228,7 +231,13 @@ legend.small {
   gap: var(--eu-space-2) var(--eu-space-3);
 }
 
+.check > span {
+  min-inline-size: 0;
+}
+
 .check {
+  min-inline-size: 0;
+  max-inline-size: 100%;
   display: inline-flex;
   align-items: center;
   gap: var(--eu-space-2);
@@ -237,6 +246,7 @@ legend.small {
 }
 
 .check input {
+  flex: none;
   inline-size: 16px;
   block-size: 16px;
   margin: 0;
@@ -245,6 +255,7 @@ legend.small {
 
 .media-list,
 .variant-list {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--eu-space-3);
   list-style: none;
@@ -290,6 +301,8 @@ legend.small {
 }
 
 .variant {
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
   display: grid;
   gap: var(--eu-space-2);
   padding: var(--eu-space-3);
@@ -298,6 +311,7 @@ legend.small {
 }
 
 .variant-field {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--eu-space-1);
   justify-items: start;
@@ -384,6 +398,7 @@ legend.small {
 }
 
 .totals {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--eu-space-2);
   margin: 0;
@@ -426,4 +441,35 @@ legend.small {
   .eu-table td {
     padding-inline: var(--eu-space-2);
   }
+}
+
+.eu-field,
+.pair > * {
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+}
+
+.eu-field label,
+.eu-field-error,
+.eu-card p,
+.breakable,
+.eu-card strong {
+  overflow-wrap: anywhere;
+}
+
+.eu-badge {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+.spread > .copyable {
+  flex: 0 1 auto;
+}
+
+.eu-dialog {
+  overflow-wrap: anywhere;
+}
+
+.spread > strong {
+  min-inline-size: 0;
 }

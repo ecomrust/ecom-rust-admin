@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{Call, Media, OptionType, Product, Variant, money, optional};
 use crate::locale::t;
-use crate::ui::{Fields, Rows, field_errors};
+use crate::ui::{Fields, Rows, field_errors, settle};
 
 pub const MAX_UNCONFIRMED_COMBINATIONS: usize = 250;
 
@@ -87,6 +87,15 @@ pub fn is_price(value: &str) -> bool {
     }
 }
 
+/// Units left to sell when some stock on hand is reserved.
+pub fn available(saved: RwSignal<Option<Variant>>) -> Option<i32> {
+    saved.with(|v| {
+        v.as_ref()
+            .filter(|v| v.available_stock != v.stock)
+            .map(|v| v.available_stock)
+    })
+}
+
 pub fn stock_count(value: &str) -> Option<i32> {
     match value.trim() {
         "" => Some(0),
@@ -158,20 +167,6 @@ impl VariantForm {
         }
     }
 
-    fn accept(&self, variant: Variant, types: &[OptionType]) {
-        self.sku.set(variant.sku.clone().unwrap_or_default());
-        self.price.set(
-            variant
-                .price
-                .as_ref()
-                .map(|p| p.amount.clone())
-                .unwrap_or_default(),
-        );
-        self.stock.set(variant.stock.to_string());
-        self.picks.set(picks_for(types, &variant.option_value_ids));
-        self.saved.set(Some(variant));
-    }
-
     fn validate(&self) -> Fields {
         let mut errors = Fields::new();
         let price = self.price.get_untracked();
@@ -191,23 +186,60 @@ impl VariantForm {
         errors
     }
 
+    fn draft(&self) -> Draft {
+        Draft {
+            saved: self.saved.get_untracked(),
+            sku: self.sku.get_untracked(),
+            price: self.price.get_untracked(),
+            stock: self.stock.get_untracked(),
+            picks: self.picks.get_untracked(),
+        }
+    }
+
+    fn settle(&self, sent: &Draft, variant: Variant, types: &[OptionType]) {
+        settle(self.sku, &sent.sku, variant.sku.clone().unwrap_or_default());
+        let price = variant
+            .price
+            .as_ref()
+            .map(|p| p.amount.clone())
+            .unwrap_or_default();
+        settle(self.price, &sent.price, price);
+        settle(self.stock, &sent.stock, variant.stock.to_string());
+        settle(
+            self.picks,
+            &sent.picks,
+            picks_for(types, &variant.option_value_ids),
+        );
+        self.saved.try_set(Some(variant));
+    }
+}
+
+/// A variant row's values at the moment save was pressed.
+struct Draft {
+    saved: Option<Variant>,
+    sku: String,
+    price: String,
+    stock: String,
+    picks: Picks,
+}
+
+impl Draft {
     /// The create or patch this row needs, or `None` when it is unchanged.
-    pub fn call(&self, product: &str, currency: &str, types: &[OptionType]) -> Option<Call> {
-        let sku = self.sku.get_untracked().trim().to_owned();
-        let price = self.price.get_untracked().trim().to_owned();
-        let stock = stock_count(&self.stock.get_untracked()).unwrap_or(0);
-        let picks = self.picks.get_untracked();
+    fn call(&self, product: &str, currency: &str, types: &[OptionType]) -> Option<Call> {
+        let sku = self.sku.trim();
+        let price = self.price.trim();
+        let stock = stock_count(&self.stock).unwrap_or(0);
         let mut body = Map::new();
-        match self.saved.get_untracked() {
+        match &self.saved {
             None => {
                 if !sku.is_empty() {
                     body.insert("sku".into(), json!(sku));
                 }
                 if !price.is_empty() {
-                    body.insert("price".into(), money(&price, currency));
+                    body.insert("price".into(), money(price, currency));
                 }
                 body.insert("stock".into(), json!(stock));
-                body.insert("options".into(), option_body(&picks));
+                body.insert("options".into(), option_body(&self.picks));
                 Some(Call::new(
                     "POST",
                     format!("/products/{product}/variants"),
@@ -215,19 +247,19 @@ impl VariantForm {
                 ))
             }
             Some(saved) => {
-                if sku != saved.sku.clone().unwrap_or_default() {
+                if sku != saved.sku.as_deref().unwrap_or_default() {
                     body.insert("sku".into(), json!(sku));
                 }
                 if !price.is_empty()
-                    && saved.price.as_ref().map(|p| p.amount.as_str()) != Some(&price)
+                    && saved.price.as_ref().map(|p| p.amount.as_str()) != Some(price)
                 {
-                    body.insert("price".into(), money(&price, currency));
+                    body.insert("price".into(), money(price, currency));
                 }
                 if stock != saved.stock {
                     body.insert("stock".into(), json!(stock));
                 }
-                if picks != picks_for(types, &saved.option_value_ids) {
-                    body.insert("options".into(), option_body(&picks));
+                if self.picks != picks_for(types, &saved.option_value_ids) {
+                    body.insert("options".into(), option_body(&self.picks));
                 }
                 (!body.is_empty()).then(|| {
                     Call::new(
@@ -368,31 +400,48 @@ impl ProductForm {
         }
     }
 
-    /// Adds a variant for every combination not already present. Variants without
-    /// a full set of options take the first new combinations.
+    /// Adds a variant for every combination not already present. A variant that already
+    /// agrees with a combination takes on its missing values; no existing value changes.
     pub fn generate(&self, selection: &[(String, Vec<String>)]) {
-        let kinds: Vec<&String> = selection
-            .iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, _)| k)
-            .collect();
-        let mut rows = self.variants.get_untracked();
+        let rows = self.variants.get_untracked();
         let mut present: Vec<Picks> = rows.iter().map(|row| row.picks.get_untracked()).collect();
-        let mut spare: Vec<VariantForm> = rows
-            .drain(..)
-            .filter(|row| {
-                row.picks
-                    .with_untracked(|p| kinds.iter().any(|kind| !p.contains_key(*kind)))
-            })
-            .collect();
-        spare.reverse();
+        let mut free: Vec<usize> = (0..rows.len()).collect();
         for picks in combinations(selection) {
-            if present.contains(&picks) {
+            let holds = |have: &Picks| picks.iter().all(|(k, v)| have.get(k) == Some(v));
+            if present.iter().any(holds) {
                 continue;
             }
-            let row = spare.pop().unwrap_or_else(|| self.add_variant());
-            row.picks.set(picks.clone());
-            present.push(picks);
+            let reuse = free
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| {
+                    picks
+                        .iter()
+                        .all(|(k, v)| present[**i].get(k).is_none_or(|have| have == v))
+                })
+                .max_by_key(|(_, i)| {
+                    (
+                        present[**i]
+                            .keys()
+                            .filter(|k| picks.contains_key(*k))
+                            .count(),
+                        std::cmp::Reverse(**i),
+                    )
+                })
+                .map(|(slot, i)| (slot, *i));
+            match reuse {
+                Some((slot, i)) => {
+                    free.remove(slot);
+                    let mut merged = present[i].clone();
+                    merged.extend(picks);
+                    rows[i].picks.set(merged.clone());
+                    present[i] = merged;
+                }
+                None => {
+                    self.add_variant().picks.set(picks.clone());
+                    present.push(picks);
+                }
+            }
         }
     }
 
@@ -402,6 +451,12 @@ impl ProductForm {
         if self.name.with_untracked(|name| name.trim().is_empty()) {
             self.errors.update(|e| {
                 e.insert("name".into(), t("product.name_required").into());
+            });
+            ok = false;
+        }
+        if self.id().is_some() && self.slug.with_untracked(|slug| slug.trim().is_empty()) {
+            self.errors.update(|e| {
+                e.insert("slug".into(), t("product.slug_required").into());
             });
             ok = false;
         }
@@ -460,24 +515,49 @@ impl ProductForm {
         })
     }
 
-    fn accept_product(&self, product: Product) {
-        self.name.set(product.name.clone());
-        self.slug.set(product.slug.clone());
-        self.description
-            .set(product.description.clone().unwrap_or_default());
-        self.category_ids.set(product.category_ids.clone());
-        self.saved.set(Some(product));
-    }
-
     /// Saves every pending change. Changes that landed stay recorded, so a retry
-    /// after a failure sends only what is left.
+    /// after a failure sends only what is left. Once started, the save finishes
+    /// even when the page is closed.
     pub async fn save(&self, api: &StoreClient) -> Result<String, Option<ClientError>> {
         if !self.validate() {
             return Err(None);
         }
         let types = self.option_types.get_value();
         let currency = self.currency.get_value();
-        let rows = self.variants.get_untracked();
+        let mut rows: Vec<(VariantForm, Draft)> = self
+            .variants
+            .get_untracked()
+            .into_iter()
+            .map(|row| {
+                let draft = row.draft();
+                (row, draft)
+            })
+            .collect();
+        let removed = self.removed.get_value();
+        let media: Vec<(MediaForm, String)> = self
+            .media
+            .get_untracked()
+            .into_iter()
+            .filter_map(|media| {
+                let alt = media.alt.get_untracked();
+                (alt != media.saved_alt.get_untracked()).then_some((media, alt))
+            })
+            .collect();
+        let fields = [self.name, self.slug, self.description];
+        let sent = fields.map(|field| field.get_untracked());
+        let categories = self.category_ids.get_untracked();
+        let accept = |product: Product| {
+            let saved = [
+                product.name.clone(),
+                product.slug.clone(),
+                product.description.clone().unwrap_or_default(),
+            ];
+            for ((field, sent), saved) in fields.into_iter().zip(&sent).zip(saved) {
+                settle(field, sent, saved);
+            }
+            settle(self.category_ids, &categories, product.category_ids.clone());
+            self.saved.try_set(Some(product));
+        };
         let bind = |target: RwSignal<Fields>| {
             move |err: ClientError| {
                 target.try_set(field_errors(&err));
@@ -485,17 +565,9 @@ impl ProductForm {
             }
         };
 
-        let alive = || {
-            if self.saved.is_disposed() {
-                Err(Some(ClientError::Network("page closed".into())))
-            } else {
-                Ok(())
-            }
-        };
-
         let id = match self.saved.get_untracked() {
             None => {
-                let first = rows.first().ok_or(None)?;
+                let (first, draft) = rows.first_mut().ok_or(None)?;
                 let created: Product = self.create_call(first).send(api).await.map_err(|err| {
                     let (variant, product): (Fields, Fields) =
                         field_errors(&err).into_iter().partition(|(field, _)| {
@@ -505,57 +577,90 @@ impl ProductForm {
                     self.errors.try_set(product);
                     Some(err)
                 })?;
-                alive()?;
-                let picks = first.picks.get_untracked();
-                if let Some(variant) = created.variants.first() {
-                    first.accept(variant.clone(), &types);
-                    first.picks.set(picks);
+                draft.saved = created.variants.first().cloned();
+                if let Some(variant) = draft.saved.clone() {
+                    first.settle(draft, variant, &types);
+                    // The options are still pending, so keep them on screen.
+                    settle(first.picks, &Picks::new(), draft.picks.clone());
                 }
                 let id = created.id.clone();
-                self.accept_product(created);
+                accept(created);
                 id
             }
             Some(saved) => {
                 if let Some(call) = self.product_patch(&saved) {
-                    let product = call.send(api).await.map_err(bind(self.errors))?;
-                    alive()?;
-                    self.accept_product(product);
+                    accept(call.send(api).await.map_err(bind(self.errors))?);
                 }
                 saved.id
             }
         };
 
-        for row in &rows {
-            if let Some(call) = row.call(&id, &currency, &types) {
-                let variant = call.send(api).await.map_err(bind(row.errors))?;
-                alive()?;
-                row.accept(variant, &types);
-            }
+        let saved_rows = rows.iter().filter(|(_, d)| d.saved.is_some()).count();
+        let mut pending: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(row, draft)| Some((draft.call(&id, &currency, &types)?, row, draft)))
+            .collect();
+        let mut removed = removed;
+        // Free removed SKUs before reusing them, but the kernel keeps the last variant.
+        let kept = if saved_rows == 0 { removed.pop() } else { None };
+        for variant in removed {
+            self.delete_variant(api, &id, variant).await?;
         }
-        while let Some(variant) = self.removed.with_value(|removed| removed.last().cloned()) {
-            Call::new("DELETE", format!("/products/{id}/variants/{variant}"), None)
-                .send::<Value>(api)
-                .await?;
-            alive()?;
-            self.removed.update_value(|removed| {
-                removed.pop();
-            });
-        }
-        for media in self.media.get_untracked() {
-            let alt = media.alt.get_untracked();
-            if alt != media.saved_alt.get_untracked() {
+        if let Some(kept) = kept {
+            // Create one replacement, then drop the held variant before the others.
+            let at = pending
+                .iter()
+                .position(|(c, _, _)| c.method == "POST")
+                .ok_or(None)?;
+            let (call, row, draft) = pending.remove(at);
+            let wanted = draft.sku.trim();
+            if !wanted.is_empty() {
                 Call::new(
                     "PATCH",
-                    format!("/products/{id}/media/{}", media.media.id),
-                    Some(json!({ "alt": optional(&alt) })),
+                    format!("/products/{id}/variants/{}", kept),
+                    Some(json!({ "sku": "" })),
                 )
                 .send::<Value>(api)
-                .await
-                .map_err(bind(media.errors))?;
-                media.saved_alt.try_set(alt);
+                .await?;
             }
+            let variant = call.send(api).await.map_err(bind(row.errors))?;
+            row.settle(&draft, variant, &types);
+            self.delete_variant(api, &id, kept).await?;
+        }
+        for (call, row, draft) in pending {
+            let variant = call.send(api).await.map_err(bind(row.errors))?;
+            row.settle(&draft, variant, &types);
+        }
+        for (media, alt) in media {
+            Call::new(
+                "PATCH",
+                format!("/products/{id}/media/{}", media.media.id),
+                Some(json!({ "alt": optional(&alt) })),
+            )
+            .send::<Value>(api)
+            .await
+            .map_err(bind(media.errors))?;
+            media.saved_alt.try_set(alt);
         }
         Ok(id)
+    }
+
+    async fn delete_variant(
+        &self,
+        api: &StoreClient,
+        product: &str,
+        variant: String,
+    ) -> Result<(), Option<ClientError>> {
+        Call::new(
+            "DELETE",
+            format!("/products/{product}/variants/{variant}"),
+            None,
+        )
+        .send::<Value>(api)
+        .await?;
+        self.removed
+            .try_update_value(|removed| removed.retain(|id| id != &variant));
+        Ok(())
     }
 
     pub async fn transition(
@@ -588,22 +693,39 @@ impl ProductForm {
         bytes: &[u8],
         alt: &str,
     ) -> Result<(), ClientError> {
+        let target = self.upload_target(alt)?;
+        self.attach(api, target, filename, content_type, bytes)
+            .await
+    }
+
+    /// The product and alt text for an upload, read before the file loads.
+    pub fn upload_target(&self, alt: &str) -> Result<(String, String), ClientError> {
+        let id = self
+            .id()
+            .ok_or_else(|| ClientError::Decode("product is not saved".into()))?;
+        let alt = optional(alt)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.name.get_untracked());
+        Ok((id, alt))
+    }
+
+    pub async fn attach(
+        &self,
+        api: &StoreClient,
+        (id, alt): (String, String),
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
         #[derive(serde::Deserialize)]
         struct File {
             id: String,
         }
-        let id = self
-            .id()
-            .ok_or_else(|| ClientError::Decode("product is not saved".into()))?;
         let file: File = api.upload(filename, content_type, bytes).await?;
-        let alt = optional(alt)
-            .map(str::to_owned)
-            .or_else(|| self.name.try_get_untracked())
-            .unwrap_or_default();
         let media: Media = Call::new(
             "POST",
             format!("/products/{id}/media"),
-            Some(json!({ "file_id": file.id, "alt": alt })),
+            Some(json!({ "file_id": file.id, "alt": optional(&alt) })),
         )
         .send(api)
         .await?;

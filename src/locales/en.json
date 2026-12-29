@@ -155,5 +155,11 @@
   "payment.processing": "Payment is still being confirmed. Do not place the order again. Refresh this page in a minute.",
   "payment.unknown": "Payment outcome is unknown. Do not retry. Staff will confirm the payment on the order.",
   "media.invalid": "Choose a PNG, JPEG, GIF or WebP image.",
-  "options.duplicate": "Each value must be different."
+  "options.duplicate": "Each value must be different.",
+  "error.write": "Could not save this change. Check your connection and try again.",
+  "error.session": "Your session expired. Sign in again to save this change.",
+  "error.sign_in": "Could not sign in. Check your connection and try again.",
+  "product.slug_required": "Enter a slug.",
+  "product.partial": "This product was created, but some changes were not saved. Open it to see what was saved.",
+  "product.open_saved": "Open saved product"
 }

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 pub struct Fake {
     replies: RefCell<HashMap<String, VecDeque<Response>>>,
     pub calls: RefCell<Vec<Request>>,
+    held: RefCell<Rc<std::cell::Cell<bool>>>,
 }
 
 impl Transport for Fake {
@@ -46,11 +47,30 @@ impl Transport for Fake {
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| panic!("unexpected {key}"));
         drop(replies);
-        async move { Ok(reply) }.boxed_local()
+        let held = self.held.borrow().clone();
+        async move {
+            std::future::poll_fn(|_| {
+                if held.get() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            Ok(reply)
+        }
+        .boxed_local()
     }
 }
 
 impl Fake {
+    /// Holds replies until the returned flag is cleared.
+    pub fn hold(&self) -> Rc<std::cell::Cell<bool>> {
+        let flag = Rc::new(std::cell::Cell::new(true));
+        *self.held.borrow_mut() = flag.clone();
+        flag
+    }
+
     /// Queue a reply for `"METHOD /path"`, or `"METHOD /path @store"` for one store.
     pub fn reply(&self, key: &str, status: u16, body: Value) {
         let body = if status == 204 {
@@ -115,4 +135,10 @@ pub fn signed_in() -> (Rc<Fake>, AdminClient) {
     block_on(client.login("a@example.com", "correct-horse")).unwrap();
     fake.calls.borrow_mut().clear();
     (fake, client)
+}
+
+/// Polls `future` once, expecting it to wait.
+pub fn start<F: Future + ?Sized>(future: std::pin::Pin<&mut F>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.poll(&mut cx).is_pending());
 }

@@ -1,7 +1,7 @@
+use crate::ui::spawn_write;
 use ecom_dashboard_core::{AdminClient, Country, RouteCtx, SessionState, SetupRequest, store_href};
 use ecom_ui::{Button, TextField};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::locale::t;
 use crate::ui::{Banner, Field, Fields, Load, error_for, field_errors, write_error};
@@ -27,7 +27,7 @@ impl LoginForm {
             Err(err) => {
                 let message = match err.status() {
                     Some(401 | 422) => t("login.error"),
-                    _ => t("error.load"),
+                    _ => t("error.sign_in"),
                 };
                 self.error.try_set(Some(message.into()));
                 false
@@ -55,7 +55,7 @@ pub fn login_page(ctx: RouteCtx) -> impl IntoView {
                     }
                     busy.set(true);
                     let client = client.get_value();
-                    spawn_local(async move {
+                    spawn_write(async move {
                         form.submit(&client).await;
                         busy.try_set(false);
                     });
@@ -86,6 +86,7 @@ pub fn LoginFields(
                 kind="email"
                 autocomplete="username"
                 required=true
+                disabled=busy
             />
             <TextField
                 id="password"
@@ -94,6 +95,7 @@ pub fn LoginFields(
                 kind="password"
                 autocomplete="current-password"
                 required=true
+                disabled=busy
             />
             <Button submit=true loading=busy>{t("login.submit")}</Button>
         </form>
@@ -266,13 +268,13 @@ fn setup_fields(
                 }
                 busy.set(true);
                 let (client, token) = shared.get_value();
-                spawn_local(async move {
+                spawn_write(async move {
                     form.submit(&client, &token).await;
                     busy.try_set(false);
                 });
             }
         >
-            <fieldset class="eu-card">
+            <fieldset class="eu-card" disabled=move || busy.get()>
                 <legend>{t("setup.owner")}</legend>
                 <div class="pair">
                     <TextField id="first_name" label=t("setup.first_name") value=form.first_name autocomplete="given-name" required=true error=err("first_name")/>
@@ -282,7 +284,7 @@ fn setup_fields(
                 <TextField id="password" label=t("auth.password") value=form.password kind="password" autocomplete="new-password" required=true error=err("password")/>
                 <TextField id="confirmation" label=t("setup.confirmation") value=form.confirmation kind="password" autocomplete="new-password" required=true error=err("confirmation")/>
             </fieldset>
-            <fieldset class="eu-card">
+            <fieldset class="eu-card" disabled=move || busy.get()>
                 <legend>{t("setup.store")}</legend>
                 <TextField id="store_name" label=t("setup.store_name") value=form.store_name autocomplete="organization" required=true error=err("store_name")/>
                 <Field id="country_code" label=t("setup.country") error=country_error>

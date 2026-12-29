@@ -373,3 +373,216 @@ fn every_copy_key_exists() {
         }
     }
 }
+
+fn option(id: &str, values: &[&str]) -> OptionType {
+    let values: Vec<_> = values
+        .iter()
+        .map(|v| json!({ "id": v, "label": v }))
+        .collect();
+    serde_json::from_value(json!({ "id": id, "label": id, "values": values })).unwrap()
+}
+
+#[test]
+fn generating_variants_never_changes_existing_values() {
+    run(|_, _| {
+        let types = vec![
+            option("size", &["s", "m", "l"]),
+            option("color", &["blue", "black"]),
+        ];
+        let mut saved = product(Some("5"));
+        saved["variants"] = json!([
+            variant("v1", None, &["s"]),
+            variant("v2", None, &["m"]),
+            variant("v3", None, &["l"]),
+        ]);
+        let form = ProductForm::new(
+            Some(serde_json::from_value(saved).unwrap()),
+            "USD".into(),
+            types,
+        );
+        form.offer("color", true);
+        let pick = |k: &str, vs: &[&str]| {
+            (
+                k.to_string(),
+                vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        form.generate(&[pick("size", &["s", "m"]), pick("color", &["blue", "black"])]);
+        let rows = form.variants.get_untracked();
+        let pairs: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| {
+                let p = r.picks.get_untracked();
+                (
+                    p.get("size").cloned().unwrap_or_default(),
+                    p.get("color").cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let want = [
+            ("s", "blue"),
+            ("m", "blue"),
+            ("l", ""),
+            ("s", "black"),
+            ("m", "black"),
+        ];
+        assert_eq!(pairs, want.map(|(a, b)| (a.to_string(), b.to_string())));
+
+        // Generating on one option type leaves the other type's value in place.
+        form.generate(&[pick("color", &["green"])]);
+        assert_eq!(row(form, 0).picks.get_untracked()["color"], "blue");
+        assert_eq!(row(form, 2).picks.get_untracked()["size"], "l");
+        assert_eq!(row(form, 2).picks.get_untracked()["color"], "green");
+    });
+}
+
+#[test]
+fn an_older_search_cannot_replace_a_newer_one() {
+    run(|_, _| {
+        let load = ecom_rust_admin::ui::Load::<&str>::idle();
+        let older = load.start(async { Ok("linen") });
+        let newer = load.start(async { Ok("canvas") });
+        block_on(newer);
+        block_on(older);
+        assert_eq!(load.state.get_untracked(), Some(Ok("canvas")));
+    });
+}
+
+#[test]
+fn a_started_save_finishes_after_the_page_closes() {
+    let (fake, client) = common::signed_in();
+    let api = client.store("s1");
+    let owner = Owner::new();
+    let mut saved = product(Some("5"));
+    saved["variants"] = json!([variant("v1", None, &[]), variant("v2", None, &[])]);
+    let form = owner.with(|| {
+        let form = form(saved.clone());
+        form.name.set("Cup".into());
+        row(form, 0).stock.set("7".into());
+        row(form, 1).stock.set("8".into());
+        form.media.get_untracked()[0].alt.set("Back".into());
+        form
+    });
+    fake.reply("PATCH /products/p1", 200, saved);
+    fake.reply(
+        "PATCH /products/p1/variants/v1",
+        200,
+        variant("v1", None, &[]),
+    );
+    fake.reply(
+        "PATCH /products/p1/variants/v2",
+        200,
+        variant("v2", None, &[]),
+    );
+    fake.reply("PATCH /products/p1/media/m1", 200, json!({}));
+    fake.reply("POST /products/p1/activate", 200, product(Some("5")));
+    let held = fake.hold();
+    let mut pending = Box::pin(form.transition(&api, "activate"));
+    common::start(pending.as_mut());
+    owner.cleanup();
+    held.set(false);
+    block_on(pending).unwrap();
+    assert_eq!(
+        fake.keys(),
+        [
+            "PATCH /products/p1",
+            "PATCH /products/p1/variants/v1",
+            "PATCH /products/p1/variants/v2",
+            "PATCH /products/p1/media/m1",
+            "POST /products/p1/activate"
+        ]
+    );
+    assert_eq!(
+        fake.bodies("PATCH /products/p1/variants/v2")[0],
+        json!({ "stock": 8 })
+    );
+}
+
+#[test]
+fn creating_a_product_finishes_its_variants_after_the_page_closes() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let owner = Owner::new();
+    let form = owner.with(|| {
+        let form = ProductForm::new(None, "USD".into(), vec![size()]);
+        form.name.set("Mug".into());
+        form.offer("size", true);
+        form.generate(&[("size".into(), vec!["s".into(), "l".into()])]);
+        form
+    });
+    fake.reply("POST /products", 201, product(None));
+    fake.reply(
+        "PATCH /products/p1/variants/v1",
+        200,
+        variant("v1", None, &["s"]),
+    );
+    fake.reply(
+        "POST /products/p1/variants",
+        201,
+        variant("v2", None, &["l"]),
+    );
+    let held = fake.hold();
+    let mut pending = Box::pin(form.save(&api));
+    common::start(pending.as_mut());
+    owner.cleanup();
+    held.set(false);
+    assert_eq!(block_on(pending).unwrap(), "p1");
+    assert_eq!(fake.keys().len(), 3);
+}
+
+#[test]
+fn removed_variants_free_their_sku_first() {
+    run(|fake, api| {
+        let mut saved = product(None);
+        saved["variants"] = json!([variant("v1", None, &[]), variant("v2", None, &[])]);
+        let form = form(saved);
+        form.remove_variant(1);
+        form.add_variant().sku.set("MUG".into());
+        fake.reply("DELETE /products/p1/variants/v2", 204, Value::Null);
+        fake.reply("POST /products/p1/variants", 201, variant("v3", None, &[]));
+        block_on(form.save(&api)).unwrap();
+        assert_eq!(
+            fake.keys(),
+            [
+                "DELETE /products/p1/variants/v2",
+                "POST /products/p1/variants"
+            ]
+        );
+    });
+}
+
+#[test]
+fn blank_slugs_and_write_failures_are_reported() {
+    run(|fake, api| {
+        let form = form(product(None));
+        form.slug.set(" ".into());
+        assert_eq!(block_on(form.save(&api)), Err(None));
+        assert_eq!(form.errors.get_untracked()["slug"], "Enter a slug.");
+        assert!(fake.keys().is_empty());
+        let offline = ecom_dashboard_core::ClientError::Network("down".into());
+        assert_eq!(
+            ecom_rust_admin::ui::write_error(&offline, "banner", &[]),
+            "Could not save this change. Check your connection and try again."
+        );
+    });
+}
+
+#[test]
+fn a_late_option_save_leaves_a_newly_opened_form_alone() {
+    run(|fake, api| {
+        let options = OptionForm::new();
+        options.open(Some(&size()));
+        fake.reply(
+            "PATCH /option_types/size",
+            200,
+            json!({ "id": "size", "label": "Size", "values": [] }),
+        );
+        let held = fake.hold();
+        let mut pending = Box::pin(options.submit(&api));
+        common::start(pending.as_mut());
+        options.open(None);
+        held.set(false);
+        assert!(block_on(pending));
+        assert_eq!(options.editing.get_untracked(), Some(None));
+    });
+}

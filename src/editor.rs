@@ -1,14 +1,14 @@
+use crate::ui::spawn_write;
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, TextField};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use serde_json::Value;
 
 use crate::api::{self, Call, Category, OptionType, Product};
 use crate::locale::t;
 use crate::product_form::{
-    MediaForm, ProductForm, VariantForm, combination_count, needs_confirmation, picks_text,
-    stock_count,
+    MediaForm, ProductForm, VariantForm, available, combination_count, needs_confirmation,
+    picks_text, stock_count,
 };
 use crate::products::{load_with, tenant};
 use crate::ui::{
@@ -67,6 +67,7 @@ pub fn editor_page(ctx: RouteCtx) -> impl IntoView {
                 busy: RwSignal::new(false),
                 error: RwSignal::new(None),
                 notice: RwSignal::new(None),
+                partial: RwSignal::new(false),
                 writable: permissions.can("write_products"),
             };
             editor.view(categories, &permissions)
@@ -83,6 +84,7 @@ struct Editor {
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
+    partial: RwSignal<bool>,
     writable: bool,
 }
 
@@ -97,6 +99,8 @@ impl Editor {
     }
 
     fn report(self, failure: Option<ClientError>) {
+        let partial = self.nav.with_value(|ctx| ctx.id.is_none()) && self.form.id().is_some();
+        self.partial.set(partial);
         let message = match failure {
             Some(err) => write_error(&err, t("product.save_error"), &SHOWN),
             None => t("product.save_error").into(),
@@ -116,9 +120,10 @@ impl Editor {
         }
         self.busy.set(true);
         self.error.set(None);
+        self.partial.set(false);
         self.notice.set(None);
         let pending = action(self.form, self.api.get_value());
-        spawn_local(async move {
+        spawn_write(async move {
             let result = pending.await;
             if self.busy.is_disposed() {
                 return;
@@ -197,6 +202,15 @@ impl Editor {
                     </div>
                 </header>
                 <Banner message=self.error/>
+                {move || {
+                    let id = self.partial.get().then(|| form.id()).flatten()?;
+                    Some(view! {
+                        <p class="banner" role="status">
+                            {t("product.partial")} " "
+                            <a href=self.href(&format!("products/{id}"))>{t("product.open_saved")}</a>
+                        </p>
+                    })
+                }}
                 <Banner message=self.notice tone="success"/>
                 <fieldset class="plain editor" disabled=move || self.busy.get()>
                     <div class="stack">
@@ -215,7 +229,9 @@ impl Editor {
                                 ></textarea>
                             </Field>
                             <TextField id="slug" label=t("product.slug") value=form.slug disabled=off error=err("slug")/>
-                            <p class="eu-label">{t("product.slug_help")}</p>
+                            <Show when=move || !existing.get()>
+                                <p class="eu-label">{t("product.slug_help")}</p>
+                            </Show>
                         </Card>
                         <Card title=t("card.media")>{self.media(existing, upload)}</Card>
                         <Card title=t("card.variants")>{self.variants()}</Card>
@@ -252,9 +268,12 @@ impl Editor {
                                     <Show when=move || row.stock.with(|s| stock_count(s).unwrap_or(0) == 0)>
                                         <span class="eu-badge">{t("product.out_of_stock")}</span>
                                     </Show>
-                                    {row.saved.get_untracked().filter(|v| v.available_stock != v.stock).map(|v| {
-                                        view! { <span class="eu-label">{t("product.available")} ": " {v.available_stock}</span> }
-                                    })}
+                                    {{
+                                        let saved = row.saved;
+                                        move || available(saved).map(|n| view! {
+                                            <span class="eu-label">{t("product.available")} ": " {n}</span>
+                                        })
+                                    }}
                                 </div>
                             </For>
                         </Card>
@@ -410,11 +429,12 @@ impl Editor {
             errors.set(Fields::new());
             let text = alt.get_untracked();
             self.run(t("media.added"), move |form, api| async move {
+                let target = form.upload_target(&text)?;
                 let buffer = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| Some(ClientError::Network(t("media.unreadable").into())))?;
                 let bytes = web_sys::js_sys::Uint8Array::new(&buffer).to_vec();
-                form.upload(&api, &file.name(), &file.type_(), &bytes, &text)
+                form.attach(&api, target, &file.name(), &file.type_(), &bytes)
                     .await
                     .map_err(|err| {
                         let mut fields = field_errors(&err);

@@ -308,6 +308,16 @@ async function run() {
   await page.click("Save product");
   await until("slug conflict", () => page.exists('#slug[aria-invalid="true"]'));
   await page.fill("#slug", "");
+  await page.fill("#price-0", "4");
+  await page.click("Size", 'section[aria-label="Options and variants"]');
+  await page.click("Generate variants");
+  await until("spare variants", () => page.exists("#sku-2"));
+  await page.fill("#sku-1", "MUG-02");
+  await page.click("Save product");
+  await page.see("This product was created, but some changes were not saved.");
+  assert.match(await page.eval(() => [...document.querySelectorAll("a")].find((a) => a.innerText === "Open saved product").pathname), /products\/[0-9a-f-]{36}$/);
+  await page.click("Remove variant", "li.variant:nth-child(2)");
+  await page.click("Remove variant", "li.variant:nth-child(2)");
   await page.click("Save product");
   await until("spare editor", async () => /products\/[0-9a-f-]{36}$/.test(await page.path()));
   await page.click("Archive product");
@@ -316,6 +326,7 @@ async function run() {
   await page.see("This removes the product from the catalog. Existing orders keep their line snapshots.");
   await page.key("Escape");
   await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await page.settled();
   await page.click("Delete product");
   await page.click("Delete product", "dialog[open]");
   await page.see("USD 18");
@@ -339,6 +350,47 @@ async function run() {
   await page.see("This creates up to 256 variants.");
   await page.click("Keep current variants", "dialog[open]");
   assert.equal(await page.exists("#sku-1"), false);
+  await page.rewriting(null);
+
+  step("an older search cannot replace a newer one");
+  await page.goto(`${base}/products`);
+  await page.see("Stoneware Mug");
+  await page.rewriting(async (req) => {
+    if (req.url.includes("slow")) await new Promise((done) => setTimeout(done, 800));
+    return null;
+  });
+  await page.fill("#search", "slow");
+  await page.click("Search products");
+  await page.fill("#search", "mug");
+  await page.click("Search products");
+  await page.see("Stoneware Mug");
+  await new Promise((done) => setTimeout(done, 1100));
+  assert.ok((await page.text()).includes("Stoneware Mug"));
+  await page.rewriting(null);
+
+  step("long unbroken text");
+  const long = "SKU-" + "X".repeat(60);
+  await page.rewriting((req, body) => {
+    if (/\/products\/[0-9a-f-]{36}$/.test(req.url)) return { ...body, name: long, variants: body.variants.map((v) => ({ ...v, sku: long })) };
+    if (req.url.endsWith("/option_types") || req.url.endsWith("/categories")) return { data: body.data.map((o) => ({ ...o, label: long, name: long })) };
+    return null;
+  });
+  await page.goto(`${kernel.origin}${productPath}`);
+  await page.see(long);
+  await checkLayouts("long-product");
+  for (const width of [375, 768, 1100]) {
+    await page.viewport(width, 800);
+    const spill = await page.eval(() => [...document.querySelectorAll(".eu-card")].some((c) => c.scrollWidth > c.clientWidth + 1));
+    assert.equal(spill, false, `content spills out of a card at ${width}px`);
+  }
+  await page.viewport(1280, 900);
+  await page.goto(`${base}/products/options`);
+  await page.see(long);
+  await page.click("Edit option type");
+  await checkLayouts("long-options");
+  await page.goto(`${base}/products/categories?new`);
+  await page.see(long);
+  await checkLayouts("long-categories");
   await page.rewriting(null);
 
   step("orders empty");
@@ -449,6 +501,19 @@ async function run() {
   await page.see("Pay later");
 
   step("cancel order");
+  await page.rewriting((req, body) => {
+    const text = "x".repeat(70);
+    if (req.url.endsWith(`/orders/${order.id}`)) return { ...body, email: `${text}@example.com`, number: text, items: body.items.map((i) => ({ ...i, name: text, sku: text })) };
+    if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, payment_method: { ...p.payment_method, name: text } })) };
+    return null;
+  });
+  await page.reload();
+  await page.see("x".repeat(70));
+  await checkLayouts("long-order");
+  await page.rewriting(null);
+  await page.reload();
+  await page.see("Pay later");
+
   await page.click("Cancel order");
   await page.see("This cancels the order and releases reserved stock. The shopper cannot undo this from the storefront.");
   await page.click("Keep order", "dialog[open]");

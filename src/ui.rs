@@ -32,7 +32,8 @@ pub fn write_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
             } if *status < 500 && *status != 401 => {
                 format!("{banner} ({message})")
             }
-            _ => t("error.load").into(),
+            ClientError::Api { status: 401, .. } => t("error.session").into(),
+            _ => t("error.write").into(),
         };
     }
     fields
@@ -52,6 +53,7 @@ pub fn error_for(fields: RwSignal<Fields>, key: impl Into<String>) -> Signal<Opt
 pub struct Load<T: Send + Sync + 'static> {
     pub state: RwSignal<Option<Result<T, ClientError>>>,
     attempt: RwSignal<u32>,
+    run: StoredValue<u64>,
 }
 
 impl<T: Send + Sync + 'static> Clone for Load<T> {
@@ -67,20 +69,37 @@ impl<T: Send + Sync + 'static> Load<T> {
         F: Fn() -> Fut + 'static,
         Fut: Future<Output = Result<T, ClientError>> + 'static,
     {
-        let state = RwSignal::new(None);
-        let attempt = RwSignal::new(0u32);
+        let load = Self::idle();
         Effect::new(move |_| {
-            let current = attempt.get();
+            load.attempt.track();
             let pending = fetch();
-            state.set(None);
-            spawn_local(async move {
-                let result = pending.await;
-                if attempt.try_get_untracked() == Some(current) {
-                    state.try_set(Some(result));
-                }
-            });
+            spawn_local(load.start(pending));
         });
-        Self { state, attempt }
+        load
+    }
+
+    pub fn idle() -> Self {
+        Self {
+            state: RwSignal::new(None),
+            attempt: RwSignal::new(0),
+            run: StoredValue::new(0),
+        }
+    }
+
+    /// Starts a load now. Only the latest started load may store its answer.
+    pub fn start(
+        self,
+        pending: impl Future<Output = Result<T, ClientError>>,
+    ) -> impl Future<Output = ()> {
+        let run = self.run.get_value() + 1;
+        self.run.set_value(run);
+        self.state.set(None);
+        async move {
+            let result = pending.await;
+            if self.run.try_get_value() == Some(run) {
+                self.state.try_set(Some(result));
+            }
+        }
     }
 
     pub fn reload(&self) {
@@ -340,4 +359,26 @@ impl Rows {
             None => make(),
         }
     }
+}
+
+/// Runs a write from an event handler. The future is polled once right away, so it
+/// reads the form before a later navigation can dispose it, then finishes in the background.
+pub fn spawn_write(write: impl Future<Output = ()> + 'static) {
+    let mut write = Box::pin(write);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if write.as_mut().poll(&mut cx).is_pending() {
+        spawn_local(write);
+    }
+}
+
+/// Applies a saved value unless the user changed the field while it was saving.
+pub fn settle<T>(signal: RwSignal<T>, sent: &T, saved: T)
+where
+    T: PartialEq + Send + Sync + 'static,
+{
+    signal.try_update(|current| {
+        if current == sent {
+            *current = saved;
+        }
+    });
 }
