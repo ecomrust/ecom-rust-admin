@@ -194,6 +194,9 @@ class Page {
   }
 
   async rewrite(params) {
+    if (this.dropping?.(params.request)) {
+      return this.send("Fetch.failRequest", { requestId: params.requestId, errorReason: "ConnectionReset" });
+    }
     const { body, base64Encoded } = await this.send("Fetch.getResponseBody", { requestId: params.requestId });
     const text = base64Encoded ? Buffer.from(body, "base64").toString() : body;
     const next = text ? await this.rewriter(params.request, JSON.parse(text)) : null;
@@ -211,6 +214,12 @@ class Page {
     this.rewriter = handler;
     if (handler) await this.send("Fetch.enable", { patterns: [{ urlPattern: pattern, requestStage: "Response" }] });
     else await this.send("Fetch.disable");
+  }
+
+  // Lets matching requests reach the kernel and loses their responses.
+  async losing(match) {
+    this.dropping = match;
+    await this.rewriting(match ? () => null : null);
   }
 
   async intercepting(handler) {

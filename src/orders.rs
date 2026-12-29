@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{self, Call, Context, encode, optional};
+use crate::api::{self, Call, Context, Retries, encode, optional};
 use crate::inventory::{focus_later, invalid, saved, variant_label, whole};
 use crate::locale::{items, t};
 use crate::product_form::is_price;
@@ -311,6 +311,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         doing: RwSignal::new(None),
         panel,
         form: AmountForm::new(),
+        retries: Retries::new(),
         order_error: error,
         error: RwSignal::new(None),
         notice: RwSignal::new(None),
@@ -1488,6 +1489,11 @@ pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String 
         ("refund_amount_exceeds_balance", t("refund.exceeds")),
         ("payment_not_refundable", t("error.payment_changed")),
         ("currency_mismatch", t("error.currency_mismatch")),
+        (
+            "idempotency_key_in_progress",
+            t("error.payment_in_progress"),
+        ),
+        ("idempotency_outcome_unknown", t("payment.unknown")),
         ("payment_failed", t("error.payment_failed")),
         ("provider_unavailable", t("error.provider_unavailable")),
         ("capture_exceeds_payment_amount", t("payment.capture_full")),
@@ -1529,6 +1535,17 @@ impl AmountForm {
 
     /// The checked amount, or `None` after marking the field.
     pub fn check(self, action: PaymentAction, payment: &Payment) -> Option<String> {
+        self.check_with(action, payment, |_| false)
+    }
+
+    /// Like [`AmountForm::check`], letting a retry of an unsettled refund past the balance,
+    /// which that refund may already have lowered.
+    pub fn check_with(
+        self,
+        action: PaymentAction,
+        payment: &Payment,
+        retry: impl Fn(&str) -> bool,
+    ) -> Option<String> {
         self.errors.set(Fields::new());
         self.error.set(None);
         let checked = match amount_like(&self.amount.get_untracked(), &payment.amount) {
@@ -1537,7 +1554,9 @@ impl AmountForm {
                 PaymentAction::Capture if compare(&amount, &payment.amount).is_ne() => {
                     Err(t("payment.capture_full"))
                 }
-                PaymentAction::Refund if compare(&amount, &payment.refundable_amount).is_gt() => {
+                PaymentAction::Refund
+                    if compare(&amount, &payment.refundable_amount).is_gt() && !retry(&amount) =>
+                {
                     Err(t("refund.exceeds"))
                 }
                 _ => Ok(amount),
@@ -1580,6 +1599,7 @@ struct Billing {
     doing: RwSignal<Option<PaymentPanel>>,
     panel: RwSignal<Option<PaymentPanel>>,
     form: AmountForm,
+    retries: Retries,
     order_error: RwSignal<Option<String>>,
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
@@ -1633,7 +1653,7 @@ impl Billing {
         let (api, order) = (self.api.get_value(), self.order.get_value());
         let call = action.call(&order, &payment, amount);
         spawn_write(async move {
-            let result = call.send::<Settled>(&api).await;
+            let result = self.retries.send::<Settled>(&api, call).await;
             let fresh = api.get::<Order>(&format!("/orders/{order}")).await;
             let now = api::list::<Payment>(&api, &format!("/orders/{order}/payments")).await;
             if self.busy.is_disposed() {
@@ -1867,7 +1887,13 @@ impl Billing {
                         if busy.get_untracked() {
                             return;
                         }
-                        if let Some(amount) = payment.with_value(|p| form.check(action, p)) {
+                        let order = self.order.get_value();
+                        let amount = payment.with_value(|p| {
+                            form.check_with(action, p, |amount| {
+                                self.retries.holds(&action.call(&order, &p.id, amount))
+                            })
+                        });
+                        if let Some(amount) = amount {
                             checked.set(amount);
                             confirm.set(true);
                         }

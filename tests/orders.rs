@@ -2,7 +2,7 @@ mod common;
 
 use common::signed_in;
 use ecom_dashboard_core::{Permissions, navigation};
-use ecom_rust_admin::api::{Context, products};
+use ecom_rust_admin::api::{Context, Retries, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
     AmountForm, FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, PaymentAction,
@@ -550,4 +550,73 @@ fn refunds_need_read_refunds_and_render() {
         payment_error(&err, "banner", &[]),
         t("error.currency_mismatch")
     );
+}
+
+#[test]
+fn unsettled_payment_writes_retry_with_the_same_key() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let route = "POST /orders/a/refunds";
+    Owner::new().with(|| {
+        let retries = Retries::new();
+        let refund = |amount: &str| PaymentAction::Refund.call("a", "pay1", amount);
+        let send = |amount: &str| {
+            let result =
+                block_on(retries.send::<ecom_rust_admin::orders::Refund>(&api, refund(amount)));
+            let key = fake
+                .calls
+                .borrow()
+                .last()
+                .unwrap()
+                .header("Idempotency-Key")
+                .unwrap()
+                .to_owned();
+            (result, key)
+        };
+        let done = json!({ "amount": "30.00", "currency": "USD", "status": "completed",
+            "created_at": "2026-12-29T05:56:10.000Z" });
+        let refuse = |status: u16, code: &str| {
+            fake.reply(
+                route,
+                status,
+                json!({ "error": { "code": code, "message": "no" } }),
+            );
+        };
+
+        fake.drop_next(route);
+        let (result, first) = send("30.00");
+        assert_eq!(result.unwrap_err().code(), "network_error");
+        assert!(retries.holds(&refund("30.00")));
+
+        let mut pay = flagged("completed", false, false);
+        pay.refundable_amount = "22.50".into();
+        let form = AmountForm::new();
+        form.amount.set("30".into());
+        assert_eq!(form.check(PaymentAction::Refund, &pay), None);
+        let retry = form.check_with(PaymentAction::Refund, &pay, |a| retries.holds(&refund(a)));
+        assert_eq!(retry.as_deref(), Some("30.00"));
+
+        refuse(500, "internal_error");
+        let (_, other) = send("10.00");
+        assert_ne!(other, first);
+        fake.reply(route, 201, json!({}));
+        let (result, again) = send("30.00");
+        assert_eq!(result.unwrap_err().code(), "decode_error");
+        assert_eq!(again, first);
+        refuse(409, "idempotency_key_in_progress");
+        assert_eq!(send("30.00").1, first);
+        refuse(429, "rate_limit_exceeded");
+        assert_eq!(send("30.00").1, first);
+        fake.reply(route, 201, done.clone());
+        let (result, last) = send("30.00");
+        assert!(result.is_ok());
+        assert_eq!(last, first);
+        assert!(!retries.holds(&refund("30.00")));
+
+        refuse(503, "provider_unavailable");
+        assert_eq!(send("10.00").1, other);
+        assert!(!retries.holds(&refund("10.00")));
+        fake.reply(route, 201, done);
+        assert_ne!(send("30.00").1, first);
+    });
 }

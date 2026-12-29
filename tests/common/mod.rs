@@ -16,6 +16,7 @@ pub struct Fake {
     replies: RefCell<HashMap<String, VecDeque<Response>>>,
     pub calls: RefCell<Vec<Request>>,
     held: RefCell<Rc<std::cell::Cell<bool>>>,
+    dropped: RefCell<Vec<String>>,
 }
 
 impl Transport for Fake {
@@ -26,6 +27,12 @@ impl Transport for Fake {
             request.url.strip_prefix(API_BASE).unwrap()
         );
         self.calls.borrow_mut().push(request);
+        let mut dropped = self.dropped.borrow_mut();
+        if let Some(at) = dropped.iter().position(|k| *k == key) {
+            dropped.remove(at);
+            return async { Err(ClientError::Network("connection lost".into())) }.boxed_local();
+        }
+        drop(dropped);
         let scoped = format!(
             "{} @{}",
             key,
@@ -69,6 +76,11 @@ impl Fake {
         let flag = Rc::new(std::cell::Cell::new(true));
         *self.held.borrow_mut() = flag.clone();
         flag
+    }
+
+    /// Loses the response of the next `"METHOD /path"`.
+    pub fn drop_next(&self, key: &str) {
+        self.dropped.borrow_mut().push(key.into());
     }
 
     /// Queue a reply for `"METHOD /path"`, or `"METHOD /path @store"` for one store.

@@ -1,4 +1,5 @@
-use ecom_dashboard_core::{ClientError, StoreClient};
+use ecom_dashboard_core::{ClientError, StoreClient, new_idempotency_key};
+use leptos::prelude::*;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -70,6 +71,71 @@ impl Call {
     pub async fn send<T: DeserializeOwned>(&self, api: &StoreClient) -> Result<T, ClientError> {
         api.request(self.method, &self.path, self.body.clone())
             .await
+    }
+}
+
+/// Whether a failed write may still have been applied.
+pub fn unsettled(err: &ClientError) -> bool {
+    match err {
+        ClientError::Network(_) | ClientError::Decode(_) => true,
+        ClientError::Api { status, code, .. } => match code.as_str() {
+            "provider_unavailable" | "plugin_unavailable" => false,
+            "idempotency_key_in_progress" | "idempotency_outcome_unknown" => true,
+            _ => *status >= 500,
+        },
+    }
+}
+
+/// Writes whose outcome is unknown, each held with the key that sent it.
+#[derive(Clone, Copy)]
+pub struct Retries(StoredValue<Vec<(Call, String)>>);
+
+impl Retries {
+    pub fn new() -> Self {
+        Self(StoredValue::new(Vec::new()))
+    }
+
+    pub fn holds(self, call: &Call) -> bool {
+        self.0
+            .with_value(|held| held.iter().any(|(c, _)| c == call))
+    }
+
+    /// Sends `call`, reusing the key of an identical write whose outcome is unknown.
+    pub async fn send<T: DeserializeOwned>(
+        self,
+        api: &StoreClient,
+        call: Call,
+    ) -> Result<T, ClientError> {
+        let held = self.0.with_value(|held| {
+            held.iter()
+                .find(|(c, _)| *c == call)
+                .map(|(_, k)| k.clone())
+        });
+        let retried = held.is_some();
+        let key = held.unwrap_or_else(new_idempotency_key);
+        let result = api
+            .request_with_key::<T>(call.method, &call.path, call.body.clone(), &key)
+            .await;
+        let keep = match &result {
+            Ok(_) => false,
+            // A retry turned away before the server looks up its key settles nothing.
+            Err(err) => {
+                unsettled(err) || (retried && matches!(err.status(), Some(401 | 403 | 429)))
+            }
+        };
+        self.0.try_update_value(|held| {
+            held.retain(|(c, _)| *c != call);
+            if keep {
+                held.push((call, key));
+            }
+        });
+        result
+    }
+}
+
+impl Default for Retries {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
