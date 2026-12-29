@@ -163,3 +163,29 @@ fn methods_follow_permissions_and_digital_stays_read_only() {
         assert!(html.contains("2–4") && html.contains("Read-only"));
     });
 }
+
+#[test]
+fn header_actions_wait_for_their_list() {
+    use ecom_rust_admin::api::Page;
+    use ecom_rust_admin::inventory::list_action;
+    use ecom_rust_admin::products::header_action;
+    use ecom_rust_admin::ui::Load;
+    Owner::new().with(|| {
+        let list = Load::<Vec<u8>>::idle();
+        let shown = header_action(list, true);
+        assert!(!shown.get_untracked());
+        list.state.set(Some(Ok(vec![])));
+        assert!(!shown.get_untracked());
+        list.state.set(Some(Ok(vec![1])));
+        assert!(shown.get_untracked());
+
+        let paged = Load::<Page<u8>>::idle();
+        let shown = list_action(paged, true, Signal::from(false));
+        assert!(!shown.get_untracked());
+        paged.state.set(Some(Ok(Page {
+            data: vec![1],
+            meta: Default::default(),
+        })));
+        assert!(shown.get_untracked());
+    });
+}

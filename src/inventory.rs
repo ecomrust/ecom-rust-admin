@@ -270,9 +270,11 @@ pub fn list_action<T: Send + Sync + 'static>(
     Signal::derive(move || {
         allowed
             && (filtered.get()
-                || list
-                    .state
-                    .with(|s| !matches!(s, Some(Ok(page)) if page.data.is_empty())))
+                || list.state.with(|s| match s {
+                    None => false,
+                    Some(Ok(page)) => !page.data.is_empty(),
+                    Some(Err(_)) => true,
+                }))
     })
 }
 
