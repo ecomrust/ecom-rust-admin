@@ -1432,6 +1432,44 @@ impl PaymentAction {
         }
     }
 
+    /// The action, payment, and amount a [`PaymentAction::call`] sends.
+    pub fn of(call: &Call) -> Option<(Self, String, String)> {
+        let field = |name: &str| {
+            call.body
+                .as_ref()
+                .and_then(|b| b[name].as_str())
+                .map(str::to_owned)
+        };
+        let parts: Vec<&str> = call.path.split('/').collect();
+        match parts.as_slice() {
+            ["", "orders", _, "refunds"] => {
+                Some((Self::Refund, field("payment_id")?, field("amount")?))
+            }
+            ["", "orders", _, "payments", id, "capture"] => {
+                Some((Self::Capture, (*id).to_owned(), field("amount")?))
+            }
+            ["", "orders", _, "payments", id, "void"] => {
+                Some((Self::Void, (*id).to_owned(), String::new()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn allowed(self, permissions: &Permissions) -> bool {
+        permissions.can(match self {
+            Self::Refund => "write_refunds",
+            Self::Capture | Self::Void => "write_payments",
+        })
+    }
+
+    fn retry_label(self) -> &'static str {
+        match self {
+            Self::Capture => t("payment.retry_capture"),
+            Self::Void => t("payment.retry_void"),
+            Self::Refund => t("refund.retry"),
+        }
+    }
+
     /// The message after the kernel answered, and whether it reports a failure.
     pub fn outcome(self, status: &str, unknown: bool) -> (&'static str, bool) {
         match (self, status) {
@@ -1719,11 +1757,58 @@ impl Billing {
         }
     }
 
+    /// Offers to resend each held write of `payment`, whatever the payment allows now.
+    fn held(self, payment: &Payment) -> Vec<AnyView> {
+        self.retries
+            .held()
+            .iter()
+            .filter_map(PaymentAction::of)
+            .filter(|(action, id, _)| {
+                *id == payment.id && self.permissions.with_value(|p| action.allowed(p))
+            })
+            .map(|(action, id, amount)| {
+                let what = match action {
+                    PaymentAction::Void => action.label().to_owned(),
+                    _ => format!("{} ({})", action.label(), payment.money(&amount)),
+                };
+                let note = t("payment.held").replace("{action}", &what);
+                let confirm = RwSignal::new(false);
+                let dialog = self.dialog(action, payment, amount, confirm);
+                let doing = Signal::derive(move || {
+                    self.doing
+                        .with(|d| d.as_ref().is_some_and(|(a, i)| *a == action && *i == id))
+                });
+                view! {
+                    <div class="stack tight divider">
+                        <p class="eu-label">{note}</p>
+                        <div class="actions start">
+                            <Button
+                                variant=ButtonVariant::Outline
+                                disabled=self.busy
+                                loading=doing
+                                on_click=Callback::new(move |_| confirm.set(true))
+                            >
+                                {move || if doing.get() { action.pending() } else { action.retry_label() }}
+                            </Button>
+                        </div>
+                        {dialog}
+                    </div>
+                }
+                .into_any()
+            })
+            .collect()
+    }
+
     fn controls(self, payment: Payment) -> AnyView {
+        let held = self.held(&payment);
         let actions = self.actions(&payment);
         if actions.is_empty() {
-            return ().into_any();
+            return held.into_any();
         }
+        view! { {held} {self.offered(payment, actions)} }.into_any()
+    }
+
+    fn offered(self, payment: Payment, actions: Vec<PaymentAction>) -> AnyView {
         let payment = StoredValue::new(payment);
         let voiding = RwSignal::new(false);
         (move || {

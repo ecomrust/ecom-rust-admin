@@ -500,5 +500,9 @@
   "refund.exceeds": "The refund is more than the remaining balance. Enter a smaller amount.",
   "refund.confirm": "{amount} will be refunded to {payment method}. This cannot be undone.",
   "refund.issued": "Refund issued.",
-  "refund.requested": "Refund in progress."
+  "refund.requested": "Refund in progress.",
+  "payment.held": "{action} could not be confirmed. Retry it to check the result without applying it twice.",
+  "payment.retry_capture": "Retry capture",
+  "payment.retry_void": "Retry void",
+  "refund.retry": "Retry refund"
 }

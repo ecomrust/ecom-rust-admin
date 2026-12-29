@@ -620,3 +620,83 @@ fn unsettled_payment_writes_retry_with_the_same_key() {
         assert_ne!(send("30.00").1, first);
     });
 }
+
+#[test]
+fn failures_before_the_key_is_read_keep_a_held_key() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let route = "POST /orders/a/refunds";
+    let error = |code: &str| json!({ "error": { "code": code, "message": "no" } });
+    Owner::new().with(|| {
+        let retries = Retries::new();
+        let call = PaymentAction::Refund.call("a", "pay1", "5.00");
+        let send = || {
+            let before = fake.calls.borrow().len();
+            let result = block_on(retries.send::<Value>(&api, call.clone()));
+            let key = fake.calls.borrow()[before]
+                .header("Idempotency-Key")
+                .unwrap()
+                .to_owned();
+            (result.unwrap_err().code().to_owned(), key)
+        };
+        fake.drop_next(route);
+        let (_, key) = send();
+
+        fake.reply(route, 401, error("invalid_token"));
+        fake.reply("POST /auth/refresh", 409, error("refresh_in_progress"));
+        fake.reply("POST /auth/refresh", 409, error("refresh_in_progress"));
+        assert_eq!(send(), ("refresh_in_progress".to_owned(), key.clone()));
+        assert!(retries.holds(&call));
+
+        for (status, code) in [
+            (400, "store_required"),
+            (400, "invalid_idempotency_key"),
+            (403, "access_denied"),
+            (409, "refresh_in_progress"),
+            (413, "request_too_large"),
+            (422, "channel_mismatch"),
+            (422, "channel_not_found"),
+            (422, "validation_error"),
+            (422, "idempotency_key_reused"),
+            (404, "http_error"),
+        ] {
+            fake.reply(route, status, error(code));
+            assert_eq!(send(), (code.to_owned(), key.clone()));
+            assert!(retries.holds(&call), "{code}");
+        }
+
+        fake.reply(
+            route,
+            422,
+            json!({ "error": { "code": "validation_error", "message": "no", "fields": { "amount": ["amount is invalid"] } } }),
+        );
+        assert_eq!(send().1, key);
+        assert!(!retries.holds(&call));
+
+        fake.drop_next(route);
+        let (_, next) = send();
+        assert_ne!(next, key);
+        fake.reply(route, 401, error("invalid_token"));
+        fake.reply("POST /auth/refresh", 401, error("invalid_refresh_token"));
+        assert_eq!(send(), ("invalid_refresh_token".to_owned(), next));
+        assert!(retries.holds(&call));
+    });
+}
+
+#[test]
+fn held_payment_writes_name_their_action() {
+    for (action, amount) in [
+        (PaymentAction::Capture, "52.50"),
+        (PaymentAction::Void, ""),
+        (PaymentAction::Refund, "10.00"),
+    ] {
+        let call = action.call("a", "pay1", amount);
+        assert_eq!(
+            PaymentAction::of(&call),
+            Some((action, "pay1".to_owned(), amount.to_owned()))
+        );
+    }
+    assert!(PaymentAction::Refund.allowed(&perms(&["write_refunds"])));
+    assert!(!PaymentAction::Refund.allowed(&perms(&["write_payments"])));
+    assert!(PaymentAction::Void.allowed(&perms(&["write_payments"])));
+}

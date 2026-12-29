@@ -1229,6 +1229,7 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.click("Issue refund", "dialog[open]");
   await page.see("Refund issued.");
   assert.equal((await refunds()).length, 1);
+  assert.equal(await page.disabled("Retry refund"), undefined);
   await badge("partially_refunded");
   await until("refund listed", () => page.eval(() => document.querySelector('section[aria-label="Refunds"] tbody')?.innerText.includes("USD 30.00")));
   assert.equal(await page.disabled("Void payment"), undefined);
@@ -1247,10 +1248,20 @@ async function payments({ store, base, orders: [order, other] }) {
   assert.equal(await page.value("#payment-amount"), left);
   await checkLayouts("refund-stale");
   await page.fill("#payment-amount", rest);
+  await page.losing((req) => req.method === "POST" && req.url.endsWith("/refunds"));
   await page.click("Issue refund", refund);
   await page.click("Issue refund", "dialog[open]");
-  await page.see("Refund issued.");
+  await page.see(`Issue refund (USD ${rest}) could not be confirmed.`);
+  await page.losing(null);
   await badge("refunded");
+  assert.equal(await page.disabled("Issue refund"), undefined);
+  await checkLayouts("refund-held");
+  await page.click("Retry refund", card);
+  await page.see(`USD ${rest} will be refunded to Pay later. This cannot be undone.`);
+  await page.click("Issue refund", "dialog[open]");
+  await page.see("Refund issued.");
+  assert.equal(await page.disabled("Retry refund"), undefined);
+  assert.equal((await refunds()).length, 3);
   await until("three refunds", () => page.eval(() => document.querySelectorAll('section[aria-label="Refunds"] tbody tr').length === 3));
   assert.equal(await page.disabled("Issue refund"), undefined);
 

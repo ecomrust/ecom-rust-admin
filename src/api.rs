@@ -86,13 +86,45 @@ pub fn unsettled(err: &ClientError) -> bool {
     }
 }
 
-/// Writes whose outcome is unknown, each held with the key that sent it.
+/// Whether the payment handler itself refused a write.
+pub fn refused(err: &ClientError) -> bool {
+    let ClientError::Api { code, fields, .. } = err else {
+        return false;
+    };
+    match code.as_str() {
+        // Session refresh can also answer validation_error, but never for these fields.
+        "validation_error" => fields.contains_key("amount") || fields.contains_key("tax_amount"),
+        "capture_exceeds_amount_owed"
+        | "capture_exceeds_payment_amount"
+        | "capture_in_flight"
+        | "concurrent_update"
+        | "currency_mismatch"
+        | "not_found"
+        | "partial_capture_unsupported"
+        | "payment_failed"
+        | "payment_in_progress"
+        | "payment_not_capturable"
+        | "payment_not_refundable"
+        | "payment_not_voidable"
+        | "provider_outcome_unknown"
+        | "provider_unavailable"
+        | "refund_amount_exceeds_balance" => true,
+        _ => false,
+    }
+}
+
+/// Payment writes whose outcome is unknown, each held with the key that sent it.
 #[derive(Clone, Copy)]
 pub struct Retries(StoredValue<Vec<(Call, String)>>);
 
 impl Retries {
     pub fn new() -> Self {
         Self(StoredValue::new(Vec::new()))
+    }
+
+    pub fn held(self) -> Vec<Call> {
+        self.0
+            .with_value(|held| held.iter().map(|(c, _)| c.clone()).collect())
     }
 
     pub fn holds(self, call: &Call) -> bool {
@@ -118,10 +150,10 @@ impl Retries {
             .await;
         let keep = match &result {
             Ok(_) => false,
-            // A retry turned away before the server looks up its key settles nothing.
-            Err(err) => {
-                unsettled(err) || (retried && matches!(err.status(), Some(401 | 403 | 429)))
-            }
+            // Only a refusal from the payment handler settles a held write. Session,
+            // access, and other failures can happen before the server reads the key.
+            Err(err) if retried => !refused(err),
+            Err(err) => unsettled(err),
         };
         self.0.try_update_value(|held| {
             held.retain(|(c, _)| *c != call);
