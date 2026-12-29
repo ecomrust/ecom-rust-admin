@@ -132,23 +132,40 @@ fn stock_lists_page_and_filter() {
 fn variant_search_needs_read_products_and_two_characters() {
     run(|fake, api| {
         assert!(
-            block_on(variants(&api, &perms(&["read_stock"]), "mug"))
+            block_on(variants(&api, &perms(&["read_stock"]), "mug", None))
                 .unwrap()
+                .data
                 .is_empty()
         );
         assert!(
-            block_on(variants(&api, &perms(&["read_products"]), " m "))
+            block_on(variants(&api, &perms(&["read_products"]), " m ", None))
                 .unwrap()
+                .data
                 .is_empty()
         );
         assert!(fake.keys().is_empty());
         fake.reply(
             "GET /variants?limit=25&filter[search][contains]=mu",
             200,
-            page(json!([{ "id": "v1", "product_id": "p1", "sku": "MUG", "product_name": "Mug", "options_text": "Size: S" }]), None),
+            page(json!([{ "id": "v1", "product_id": "p1", "sku": "MUG", "product_name": "Mug", "options_text": "Size: S" }]), Some("v1")),
         );
-        let found = block_on(variants(&api, &perms(&["read_products"]), "mu")).unwrap();
-        assert_eq!(found[0].label(), "Mug (Size: S)");
+        let reader = perms(&["read_products"]);
+        let found = block_on(variants(&api, &reader, "mu", None)).unwrap();
+        assert_eq!(found.data[0].label(), "Mug (Size: S)");
+        fake.reply(
+            "GET /variants?limit=25&filter[search][contains]=mu&cursor=v1",
+            200,
+            page(json!([{ "id": "v2", "product_id": "p1", "sku": null, "product_name": "Mug", "options_text": "Size: M" }]), None),
+        );
+        let next = block_on(variants(
+            &api,
+            &reader,
+            "mu",
+            found.meta.next_cursor.as_deref(),
+        ))
+        .unwrap();
+        assert_eq!(next.data[0].id, "v2");
+        assert_eq!(next.meta.next_cursor, None);
     });
 }
 
@@ -279,6 +296,18 @@ fn movements_and_reservations_render() {
 }
 
 #[test]
+fn restarting_a_paged_list_returns_to_its_first_page() {
+    Owner::new().with(|| {
+        let load = Load::<u8>::idle();
+        let cursor = RwSignal::new(Some("c2".to_owned()));
+        load.restart(cursor);
+        assert_eq!(cursor.get_untracked(), None);
+        load.restart(cursor);
+        assert_eq!(cursor.get_untracked(), None);
+    });
+}
+
+#[test]
 fn stock_errors_use_the_contract_copy() {
     let api = |code: &str, status| ClientError::Api {
         status,
@@ -295,6 +324,14 @@ fn stock_errors_use_the_contract_copy() {
         stock_error(&api("items_required", 422), "b", &[]),
         "Add at least one item to this transfer first."
     );
+    for (code, key) in [
+        ("incoming_stock", "error.incoming_stock"),
+        ("quantity_overflow", "error.quantity_overflow"),
+        ("location_deleted", "error.location_deleted"),
+    ] {
+        assert_eq!(stock_error(&api(code, 422), "b", &[]), t(key));
+    }
+    assert_eq!(stock_error(&api("conflict", 409), "b", &[]), "b (x)");
     assert_eq!(
         stock_error(&api("internal_error", 500), "banner", &[]),
         "banner"

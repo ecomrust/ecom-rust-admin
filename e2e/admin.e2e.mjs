@@ -564,7 +564,8 @@ async function inventory({ store, base, productPath, order, shopper }) {
   const main = await levelOf("MUG-01", home);
   const counter = (label) => page.eval((label) => [...document.querySelectorAll(".counters > div")].find((d) => d.querySelector("dt").innerText === label)?.querySelector("dd").innerText, label);
   const status = (want) => until(`status ${want}`, () => page.eval((want) => document.querySelector(".page-header .eu-badge")?.innerText === want, want));
-  const variant = "Stoneware Mug (Size: S)";
+  const variant = "Stoneware Mug (Size: S)\nMUG-01";
+  const focused = (id) => until(`focus on ${id}`, () => page.eval((id) => document.activeElement?.id === id, id));
 
   step("inventory list");
   await page.goto(`${kernel.origin}${productPath}`);
@@ -589,8 +590,17 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.see("Choose a variant and a location, then enter how many units are on hand.");
   await page.click("Add stock level", "form");
   await page.see("Choose a variant.");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/variants") && !req.url.includes("cursor=")
+    ? { data: body.data.slice(0, 1), meta: { next_cursor: body.data[0].id, has_more: true } }
+    : null));
+  await page.fill("#level-variant", "Stoneware");
+  await page.click("Next page", 'form[aria-label="Add stock level"]');
+  await until("later matches", () => page.eval(() => document.querySelector(".picks")?.innerText.includes("MUG-02")));
   await page.fill("#level-variant", "MUG-01");
+  await until("first page again", () => page.eval(() => document.querySelector(".picks")?.innerText.includes("MUG-01")));
+  await page.rewriting(null);
   await page.click(variant);
+  await focused("level-count");
   await page.choose("#level-location", home.name);
   await page.fill("#level-count", "3");
   await page.click("Add stock level", "form");
@@ -628,6 +638,13 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.see("Stock level saved.");
   await until("adjusted", async () => (await counter("On hand")) === "15");
   await page.see("found in back room");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/stock_movements") && !req.url.includes("cursor=")
+    ? { ...body, meta: { next_cursor: body.data[0].id, has_more: true } }
+    : null));
+  await page.reload();
+  const ledger = 'section[aria-label="Movement ledger"]';
+  await page.click("Next page", ledger);
+  await page.see("First page");
   await page.click("Adjust stock");
   await page.click("Record recount");
   await page.fill("#stock-amount", "14");
@@ -635,6 +652,8 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.click("Record recount", "form .actions");
   await until("recounted", async () => (await counter("On hand")) === "14");
   await page.see("recount");
+  await page.gone("First page");
+  await page.rewriting(null);
 
   step("create transfer");
   await page.click("Create transfer");
@@ -649,24 +668,28 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.click("Create transfer", "form");
   await page.see("This transfer has not moved any stock yet");
   await page.see("Transfer saved.");
+  await until("created flag dropped", async () => !(await page.path()).includes("?"));
   const item = `#item-${main.variant_id}`;
   assert.equal(await page.value(item), "1");
   await page.fill("#transfer-variant", "MUG-01");
   await page.click(variant);
   await page.see("This variant is already on the transfer. Change its quantity instead.");
   await page.fill("#transfer-variant", "MUG-02");
-  await page.click("Stoneware Mug (Size: Medium)");
+  await page.click("Stoneware Mug (Size: Medium)\nMUG-02");
   await until("second item", () => page.eval(() => document.querySelectorAll("li.variant").length === 2));
-  await page.click("Remove item", "li.variant:nth-child(2)");
+  await until("focus on new item", () => page.eval(() => document.activeElement?.closest("li.variant") === document.querySelectorAll("li.variant")[1]));
+  await page.click("Remove item Stoneware Mug (Size: Medium)");
   await until("one item", () => page.eval(() => document.querySelectorAll("li.variant").length === 1));
   await page.fill(item, "0");
   await page.click("Save transfer items");
   await page.see("Enter a whole number of one or more.");
-  await page.fill(item, "50");
+  await page.fill(item, "40");
   await page.click("Save transfer items");
   await page.see("Transfer saved.");
+  await page.fill(item, "50");
   await page.click("Mark in transit");
   await page.see("The source location does not have enough stock. Lower the quantity or add stock there.");
+  await page.see("0 / 50");
   await checkLayouts("transfer-draft", { desktop: true });
 
   step("ship and receive transfer");
@@ -679,7 +702,10 @@ async function inventory({ store, base, productPath, order, shopper }) {
   const receive = 'input[id^="receive-"]';
   assert.equal(await page.value(receive), "4");
   await checkLayouts("receive-transfer", { mobile: true });
+  await page.fill(receive, "40");
+  await page.see("This is more than is outstanding.");
   await page.fill(receive, "1");
+  await page.gone("This is more than is outstanding.");
   await page.click("Receive transfer", "form");
   await status("partially_received");
   await page.click("Receive transfer");
@@ -687,6 +713,7 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.click("Receive transfer", "form");
   await status("received");
   assert.equal((await levelOf("MUG-01", outlet)).count_on_hand, 7);
+  assert.ok(!(await page.text()).includes("Outstanding"));
   const doneUrl = `${kernel.origin}${await page.path()}`;
 
   step("cancel and delete transfers");
@@ -712,12 +739,23 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await status("canceled");
   assert.equal((await levelOf("MUG-01", home)).count_on_hand, 10);
 
+  const raced = await draft();
+  await api("POST", `/admin/stock_transfers/${raced.id}/mark_in_transit`, staff, {});
+  await page.goto(`${base}/transfers/${raced.id}`);
+  await status("in_transit");
+  await api("POST", `/admin/stock_transfers/${raced.id}/cancel`, staff, { on_in_transit: "restock" });
+  await page.click("Receive transfer");
+  await status("canceled");
+  await page.see("This record can no longer be edited. Reload it to see its current status.");
+  assert.equal(await page.exists(receive), false);
+
   const spare = await draft();
   await page.goto(`${base}/transfers/${spare.id}`);
   await page.click("Delete transfer");
   await page.see("This draft transfer and its items will be deleted.");
   await page.click("Delete transfer", "dialog[open]");
   await page.see("Transfer deleted.");
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
   await page.see(moving.number);
   await checkLayouts("transfers");
 

@@ -3,14 +3,15 @@
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient, store_href};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table, TextField};
 use leptos::prelude::*;
-use leptos_router::hooks::use_query_map;
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::{self, Call, Page, encode, optional, page_path};
 use crate::inventory::{
-    Location, SEARCH, VariantPick, VariantPicker, fail, invalid, list_action, location_options,
-    locations, saved, stock_error, variant_cell, variant_label, whole,
+    Location, SEARCH, VariantPick, VariantPicker, fail, focus_later, invalid, list_action,
+    location_options, locations, saved, stock_error, variant_cell, variant_label, whole,
 };
 use crate::locale::{items, t};
 use crate::products::{load_with, tenant};
@@ -232,6 +233,7 @@ impl ItemsForm {
         self.errors.update(|e| {
             e.remove("variant_id");
         });
+        self.error.set(None);
         let row = self.row(pick.id, (pick.product_name, pick.options_text, pick.sku), 1);
         self.rows.update(|rows| rows.push(row));
         true
@@ -294,19 +296,65 @@ impl ItemsForm {
     }
 
     /// Saves unsaved items, then ships the transfer.
-    pub async fn ship(self, api: &StoreClient, id: &str) -> Result<Transfer, Option<ClientError>> {
+    pub async fn ship(self, api: &StoreClient, id: &str) -> Result<Transfer, ShipFailure> {
         if self.rows.with_untracked(Vec::is_empty) {
             self.error.set(Some(t("error.items_required").into()));
-            return Err(None);
+            return Err(ShipFailure::Items);
         }
-        if self.dirty() && self.save(api, id).await.is_none() {
-            return Err(None);
+        let mut saved = None;
+        if self.dirty() {
+            saved = Some(Box::new(
+                self.save(api, id).await.ok_or(ShipFailure::Items)?,
+            ));
         }
         Call::new("POST", path(id, "/mark_in_transit"), Some(json!({})))
             .send(api)
             .await
-            .map_err(Some)
+            .map_err(|error| ShipFailure::Refused { error, saved })
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ShipFailure {
+    /// The items form shows why.
+    Items,
+    /// Shipping failed, possibly after `saved` items were stored.
+    Refused {
+        error: ClientError,
+        saved: Option<Box<Transfer>>,
+    },
+}
+
+/// Whether a received quantity is above what the line still owes.
+pub fn over_received(value: &str, outstanding: i32) -> bool {
+    whole(value).is_some_and(|n| n > outstanding)
+}
+
+/// Reads a one-time flag from the address and removes it, so a reload does not repeat it.
+fn take_flag(flag: &str) -> bool {
+    let present = use_query_map().with_untracked(|q| q.get(flag).is_some());
+    if present {
+        let navigate = use_navigate();
+        let location = use_location();
+        let path = location.pathname.get_untracked();
+        let search = location.search.get_untracked();
+        leptos::task::spawn_local(async move {
+            if location.pathname.try_get_untracked().as_ref() != Some(&path)
+                || location.search.try_get_untracked().as_ref() != Some(&search)
+            {
+                return;
+            }
+            navigate(
+                &path,
+                NavigateOptions {
+                    replace: true,
+                    scroll: false,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    present
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +479,7 @@ pub fn transfers_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let writable = tenant.permissions.can("write_stock");
     let query = use_query_map();
+    let deleted = take_flag("deleted");
     let creating = Memo::new(move |_| writable && query.with(|q| q.get("new").is_some()));
     let input = RwSignal::new(String::new());
     let search = RwSignal::new(String::new());
@@ -557,9 +606,9 @@ pub fn transfers_page(ctx: RouteCtx) -> impl IntoView {
     view! {
         <div class="stack page">
             <Header title=t("transfers.title")>{move || (shown.get() && !creating.get()).then(create)}</Header>
-            <Show when=move || query.with(|q| q.get("deleted").is_some())>
+            {deleted.then(|| view! {
                 <p class="banner" data-tone="success" role="status">{t("transfer.deleted")}</p>
-            </Show>
+            })}
             {form_view}
             <form
                 class="search"
@@ -616,7 +665,7 @@ pub fn transfer_page(ctx: RouteCtx) -> impl IntoView {
             }
         })
     };
-    let created = use_query_map().with_untracked(|q| q.get("created").is_some());
+    let created = take_flag("created");
     let notice = RwSignal::new(created.then(|| saved(t("transfer.heading"))));
     let back = tenant.href("transfers");
     let nav = StoredValue::new(ctx);
@@ -723,11 +772,13 @@ impl Detail {
         self.run(Action::Ship, move |api, id| async move {
             match self.items.ship(&api, &id).await {
                 Ok(next) => Some(next),
-                Err(err) => {
-                    if let Some(err) = err {
-                        self.error
-                            .try_set(Some(stock_error(&err, t("transfer.ship_error"), &[])));
+                Err(ShipFailure::Items) => None,
+                Err(ShipFailure::Refused { error, saved }) => {
+                    if let Some(saved) = saved {
+                        self.transfer.try_set(*saved);
                     }
+                    self.error
+                        .try_set(Some(stock_error(&error, t("transfer.ship_error"), &[])));
                     None
                 }
             }
@@ -814,7 +865,7 @@ impl Detail {
                     {move || if editable.get() {
                         self.items_form(picks).into_any()
                     } else {
-                        item_table(self.transfer.with(|t| t.items.clone())).into_any()
+                        self.transfer.with(item_table).into_any()
                     }}
                 </div>
                 <div class="stack">
@@ -913,9 +964,16 @@ impl Detail {
                                             disabled=working
                                             error=error_for(form.errors, variant)
                                         />
-                                        <Button variant=ButtonVariant::Outline disabled=working on_click=Callback::new(move |_| form.remove(&remove))>
+                                        <button
+                                            type="button"
+                                            class="eu-button"
+                                            data-variant="outline"
+                                            aria-label=format!("{} {}", t("transfer.remove_item"), row.label())
+                                            disabled=move || working.get()
+                                            on:click=move |_| form.remove(&remove)
+                                        >
                                             {t("transfer.remove_item")}
-                                        </Button>
+                                        </button>
                                     </div>
                                 </li>
                             }
@@ -930,7 +988,10 @@ impl Detail {
                             permissions=self.permissions.get_value()
                             disabled=working
                             error=error_for(form.errors, "variant_id")
-                            on_pick=Callback::new(move |pick| { form.add(pick); })
+                            on_pick=Callback::new(move |pick: VariantPick| {
+                                let field = format!("item-{}", pick.id);
+                                focus_later(if form.add(pick) { field } else { "transfer-variant".into() });
+                            })
                         />
                     }
                     .into_any()
@@ -952,6 +1013,17 @@ impl Detail {
             let id = id.clone();
             async move { api.get::<Transfer>(&path(&id, "")).await }
         });
+        Effect::new(move |_| {
+            let closed = fresh.state.with(|s| match s {
+                Some(Ok(now)) if !now.in_flight() => Some(now.clone()),
+                _ => None,
+            });
+            if let Some(now) = closed {
+                self.transfer.set(now);
+                self.panel.set(None);
+                self.error.set(Some(t("error.not_editable").into()));
+            }
+        });
         let receiving = self.doing(Action::Receive);
         let working = self.working();
         let close = move || {
@@ -965,10 +1037,14 @@ impl Detail {
             <section class="eu-card" aria-label=t("transfer.receive")>
                 <h2>{t("transfer.receive")}</h2>
                 {fresh.view_as(None, t("transfer.receive_loading"), t("transfer.error"), move |transfer: Transfer| {
+                    if !transfer.in_flight() {
+                        return ().into_any();
+                    }
                     let form = ReceiveForm::new(&transfer);
                     let lines = form.lines.get_value().into_iter().map(|(line, value)| {
                         let label = format!("{} {}", t("transfer.accepted_of"), line.label());
                         let outstanding = format!("{} {}", t("transfer.outstanding"), line.outstanding);
+                        let owed = line.outstanding;
                         view! {
                             <div class="variant-field">
                                 <TextField
@@ -980,6 +1056,9 @@ impl Detail {
                                     error=error_for(form.errors, line.id)
                                 />
                                 <span class="eu-label num">{outstanding}</span>
+                                <Show when=move || value.with(|v| over_received(v, owed))>
+                                    <p class="eu-field-error" role="status">{t("transfer.over_received")}</p>
+                                </Show>
                             </div>
                         }
                     }).collect_view();
@@ -1004,6 +1083,7 @@ impl Detail {
                             </div>
                         </form>
                     }
+                    .into_any()
                 })}
                 <Show when=move || !fresh.state.with(|s| matches!(s, Some(Ok(_))))>
                     <div class="actions">{close()}</div>
@@ -1092,7 +1172,10 @@ impl Detail {
     }
 }
 
-pub fn item_table(lines: Vec<TransferItem>) -> impl IntoView + use<> {
+pub fn item_table(transfer: &Transfer) -> impl IntoView + use<> {
+    let lines = transfer.items.clone();
+    // The kernel reports outstanding units on closed transfers too.
+    let moving = transfer.in_flight();
     let count = lines.len();
     let body = if lines.is_empty() {
         view! { <EmptyState heading=t("transfer.items_empty") body=t("transfer.items_empty_body")/> }.into_any()
@@ -1106,13 +1189,17 @@ pub fn item_table(lines: Vec<TransferItem>) -> impl IntoView + use<> {
                     </td>
                     <td class="num">{line.quantity_shipped}</td>
                     <td class="num">{line.quantity_received}</td>
-                    <td class="num">{line.outstanding}</td>
+                    {moving.then(|| view! { <td class="num">{line.outstanding}</td> })}
                 </tr>
             })
             .collect_view();
+        let mut columns = vec![t("order.item"), t("order.quantity"), t("movement.received")];
+        if moving {
+            columns.push(t("transfer.outstanding_col"));
+        }
         view! {
             <p class="eu-label">{items(count)}</p>
-            <Table columns=vec![t("order.item"), t("order.quantity"), t("movement.received"), t("transfer.outstanding_col")]>{rows}</Table>
+            <Table columns=columns>{rows}</Table>
         }
         .into_any()
     };

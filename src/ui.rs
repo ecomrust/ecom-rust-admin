@@ -106,6 +106,15 @@ impl<T: Send + Sync + 'static> Load<T> {
         self.attempt.try_update(|n| *n += 1);
     }
 
+    /// Reloads a paged list from its first page.
+    pub fn restart(&self, cursor: RwSignal<Option<String>>) {
+        if cursor.try_with_untracked(Option::is_some) == Some(true) {
+            cursor.try_set(None);
+        } else {
+            self.reload();
+        }
+    }
+
     /// Renders `view` once loaded, with the shared skeleton and error states.
     pub fn view<V: IntoView + 'static>(
         self,

@@ -180,12 +180,17 @@ pub async fn variants(
     api: &StoreClient,
     permissions: &Permissions,
     term: &str,
-) -> Result<Vec<VariantPick>, ClientError> {
+    cursor: Option<&str>,
+) -> Result<Page<VariantPick>, ClientError> {
     let term = term.trim();
     if !permissions.can("read_products") || term.chars().count() < 2 {
-        return Ok(Vec::new());
+        return Ok(Page {
+            data: Vec::new(),
+            meta: Default::default(),
+        });
     }
-    api::list(api, &page_path("/variants", &[(SEARCH, term)], None)).await
+    api.get(&page_path("/variants", &[(SEARCH, term)], cursor))
+        .await
 }
 
 /// The level already tracking `variant` at `location`.
@@ -220,6 +225,8 @@ pub fn stock_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
         "items_required" => Some(t("error.items_required")),
         "not_editable" | "invalid_transition" => Some(t("error.not_editable")),
         "incoming_stock" => Some(t("error.incoming_stock")),
+        "quantity_overflow" => Some(t("error.quantity_overflow")),
+        "location_deleted" => Some(t("error.location_deleted")),
         _ => None,
     };
     if let Some(known) = known {
@@ -228,7 +235,11 @@ pub fn stock_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
     if err.status() == Some(401) {
         return t("error.session").into();
     }
-    field_errors(err)
+    let fields = field_errors(err);
+    if fields.is_empty() && err.status().is_some_and(|status| status < 500) {
+        return crate::ui::write_error(err, banner, shown);
+    }
+    fields
         .iter()
         .filter(|(field, _)| !shown.contains(&field.as_str()))
         .fold(banner.to_owned(), |out, (field, message)| {
@@ -291,6 +302,22 @@ pub fn variant_cell(name: AnyView, options: String, sku: Option<String>) -> impl
     }
 }
 
+/// Moves focus to the element `id` once the current update has rendered.
+pub fn focus_later(id: String) {
+    #[cfg(target_arch = "wasm32")]
+    request_animation_frame(move || {
+        use leptos::wasm_bindgen::JsCast;
+        if let Some(target) = document()
+            .get_element_by_id(&id)
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = target.focus();
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
 /// Searches variants as the user types.
 #[component]
 pub fn VariantPicker(
@@ -308,14 +335,22 @@ pub fn VariantPicker(
             (v.chars().count() >= 2).then(|| v.to_owned())
         })
     });
+    let cursor = RwSignal::new(None::<String>);
+    let restart = move || {
+        if cursor.try_with_untracked(Option::is_some) == Some(true) {
+            cursor.set(None);
+        }
+    };
     let found = load_with(api, move |api| {
         let term = term.get().unwrap_or_default();
+        let at = cursor.get();
         let permissions = permissions.clone();
-        async move { variants(&api, &permissions, &term).await }
+        async move { variants(&api, &permissions, &term, at.as_deref()).await }
     });
     view! {
         <div
             class="stack tight"
+            on:input=move |_| restart()
             on:keydown=move |event| {
                 if event.key() == "Enter" && event_target::<web_sys::Element>(&event).id() == id {
                     event.prevent_default();
@@ -328,8 +363,9 @@ pub fn VariantPicker(
                     return view! { <p class="eu-label">{t("picker.help")}</p> }.into_any();
                 }
                 found
-                    .view_as(Some(1), t("picker.loading"), t("picker.error"), move |rows: Vec<VariantPick>| {
-                        if rows.is_empty() {
+                    .view_as(Some(1), t("picker.loading"), t("picker.error"), move |page: Page<VariantPick>| {
+                        let rows = page.data;
+                        if rows.is_empty() && cursor.with_untracked(Option::is_none) {
                             return view! { <p class="eu-label" role="status">{t("picker.none")}</p> }.into_any();
                         }
                         view! {
@@ -345,14 +381,15 @@ pub fn VariantPicker(
                                                 <button
                                                     type="button"
                                                     class="pick"
-                                                    aria-label=label.clone()
                                                     disabled=move || disabled.get()
                                                     on:click=move |_| {
                                                         on_pick.run(row.get_value());
+                                                        restart();
                                                         input.try_set(String::new());
                                                     }
                                                 >
-                                                    <span>{label.clone()}</span>
+                                                    <span>{label}</span>
+                                                    " "
                                                     <span class="eu-label">{sku}</span>
                                                 </button>
                                             </li>
@@ -360,6 +397,7 @@ pub fn VariantPicker(
                                     })
                                     .collect_view()}
                             </ul>
+                            <Pager cursor=cursor next=page.meta.next_cursor/>
                         }
                         .into_any()
                     })
@@ -697,6 +735,7 @@ fn levels_page(ctx: RouteCtx, notice: RwSignal<Option<String>>) -> impl IntoView
                                                 disabled=busy
                                                 on_click=Callback::new(move |_| {
                                                     form.variant.set(None);
+                                                    focus_later("level-variant".into());
                                                     form.existing.set(None);
                                                     form.errors.update(|e| { e.remove("variant_id"); });
                                                 })
@@ -721,6 +760,7 @@ fn levels_page(ctx: RouteCtx, notice: RwSignal<Option<String>>) -> impl IntoView
                                         on_pick=Callback::new(move |pick| {
                                             form.errors.update(|e| { e.remove("variant_id"); });
                                             form.variant.set(Some(pick));
+                                            focus_later("level-count".into());
                                         })
                                     />
                                 }
@@ -1015,7 +1055,7 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                     }
                 });
                 held.reload();
-                moved.reload();
+                moved.restart(moved_cursor);
             }
         });
     };

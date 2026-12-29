@@ -4,8 +4,8 @@ use common::{Fake, signed_in};
 use ecom_dashboard_core::{Permissions, StoreClient};
 use ecom_rust_admin::inventory::VariantPick;
 use ecom_rust_admin::transfers::{
-    CreateForm, ItemsForm, ReceiveForm, Transfer, cancel, cancel_message, item_table,
-    transfer_rows, transfers_path,
+    CreateForm, ItemsForm, ReceiveForm, ShipFailure, Transfer, cancel, cancel_message, item_table,
+    over_received, transfer_rows, transfers_path,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -78,10 +78,26 @@ fn transfer_lists_and_items_render() {
             transfer_rows(vec![parse(listed)], &|p| format!("/admin/s1/{p}"), "UTC").to_html();
         assert!(html.contains(r#"href="/admin/s1/transfers/t1""#));
         assert!(html.contains("Outlet") && html.contains("None"));
-        let html = item_table(parse(transfer("received", 3)).items).to_html();
+        let html = item_table(&parse(transfer("received", 3))).to_html();
         assert!(html.contains("Mug") && html.contains("1 item"));
+        for status in ["in_transit", "partially_received"] {
+            assert!(
+                item_table(&parse(transfer(status, 3)))
+                    .to_html()
+                    .contains("Outstanding")
+            );
+        }
+        for status in ["draft", "received", "over_received", "canceled"] {
+            assert!(
+                !item_table(&parse(transfer(status, 3)))
+                    .to_html()
+                    .contains("Outstanding")
+            );
+        }
+        let mut empty = parse(transfer("draft", 1));
+        empty.items.clear();
         assert!(
-            item_table(Vec::new())
+            item_table(&empty)
                 .to_html()
                 .contains("No items on this transfer")
         );
@@ -121,19 +137,22 @@ fn shipping_saves_unsaved_items_first() {
         assert!(form.dirty());
         let rows = form.rows.get_untracked();
         rows[1].quantity.set("0".into());
-        assert_eq!(block_on(form.ship(&api, "t1")), Err(None));
+        assert_eq!(block_on(form.ship(&api, "t1")), Err(ShipFailure::Items));
         assert!(form.errors.get_untracked().contains_key("v2"));
         assert!(fake.keys().is_empty());
 
         rows[1].quantity.set("4".into());
-        fake.reply("PATCH /stock_transfers/t1", 200, transfer("draft", 2));
+        fake.reply("PATCH /stock_transfers/t1", 200, transfer("draft", 6));
         fake.reply(
             "POST /stock_transfers/t1/mark_in_transit",
             422,
             json!({ "error": { "code": "insufficient_stock", "message": "short" } }),
         );
-        let err = block_on(form.ship(&api, "t1")).unwrap_err().unwrap();
-        assert_eq!(err.code(), "insufficient_stock");
+        let Err(ShipFailure::Refused { error, saved }) = block_on(form.ship(&api, "t1")) else {
+            panic!("shipping should be refused");
+        };
+        assert_eq!(error.code(), "insufficient_stock");
+        assert_eq!(saved.unwrap().quantity_shipped, 6);
         assert_eq!(
             fake.bodies("PATCH /stock_transfers/t1")[0],
             json!({ "items": [{ "variant_id": "v1", "quantity_shipped": 2 },
@@ -154,11 +173,13 @@ fn shipping_saves_unsaved_items_first() {
 
         form.remove("v1");
         form.remove("v2");
-        assert_eq!(block_on(form.ship(&api, "t1")), Err(None));
+        assert_eq!(block_on(form.ship(&api, "t1")), Err(ShipFailure::Items));
         assert_eq!(
             form.error.get_untracked().as_deref(),
             Some("Add at least one item to this transfer first.")
         );
+        assert!(form.add(pick("v1")));
+        assert_eq!(form.error.get_untracked(), None);
     });
 }
 
@@ -168,6 +189,7 @@ fn receiving_and_canceling_send_their_choices() {
         let form = ReceiveForm::new(&parse(transfer("in_transit", 5)));
         let (_, value) = form.lines.get_value()[0].clone();
         assert_eq!(value.get_untracked(), "5");
+        assert!(over_received("6", 5) && !over_received("5", 5));
         value.set("0".into());
         assert!(block_on(form.submit(&api, "t1")).is_none());
         value.set("-1".into());
