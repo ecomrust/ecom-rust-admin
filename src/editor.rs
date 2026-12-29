@@ -11,15 +11,17 @@ use crate::product_form::{
     picks_text, stock_count,
 };
 use crate::products::{load_with, tenant};
+use crate::settings_taxes::{self, TaxCategory};
 use crate::ui::{
-    Badge, Banner, Card, Copyable, Field, Fields, error_for, field_errors, write_error,
+    Badge, Banner, Card, Copyable, Field, Fields, Select, error_for, field_errors, write_error,
 };
 
-const SHOWN: [&str; 8] = [
+const SHOWN: [&str; 9] = [
     "name",
     "slug",
     "description",
     "category_ids",
+    "tax_category_id",
     "sku",
     "price",
     "stock",
@@ -189,6 +191,11 @@ impl Editor {
         let existing = Memo::new(move |_| form.saved.with(Option::is_some));
         let stock = permissions.can("read_stock");
         let upload = self.writable && permissions.can("write_media");
+        let taxes = permissions.can("read_settings").then(|| {
+            load_with(self.api.get_value(), |api| async move {
+                settings_taxes::categories(&api).await
+            })
+        });
         view! {
             <div class="stack page">
                 <a href=self.href("products") class="back">{t("product.back")}</a>
@@ -281,6 +288,33 @@ impl Editor {
                                 <a href=self.href("inventory") class="back">{t("product.manage_stock")}</a>
                             })}
                         </Card>
+                        // shortcut: no delivery select, until products carry a delivery profile.
+                        {taxes.map(|taxes| view! {
+                            <Card title=t("card.tax")>
+                                {taxes.view_as(None, t("product.tax_loading"), t("product.tax_error"), move |rows: Vec<TaxCategory>| {
+                                    let current = form.tax_category.get_untracked();
+                                    let options: Vec<_> = rows
+                                        .into_iter()
+                                        .filter(|c| !c.is_default || c.id == current)
+                                        .map(|c| (c.id, c.name))
+                                        .collect();
+                                    view! {
+                                        <Show when=move || form.tax_category.with(String::is_empty)>
+                                            <p class="eu-label">{t("product.tax_help")}</p>
+                                        </Show>
+                                        <Select
+                                            id="tax-category"
+                                            label=t("taxes.category_record")
+                                            value=form.tax_category
+                                            options=options
+                                            blank=t("taxes.default_category")
+                                            disabled=off
+                                            error=err("tax_category_id")
+                                        />
+                                    }
+                                })}
+                            </Card>
+                        })}
                     </div>
                     <div class="stack">
                         <Card title=t("card.status")>{self.status_card(existing)}</Card>

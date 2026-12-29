@@ -102,9 +102,18 @@ fn only_placed_unfulfilled_orders_can_be_canceled() {
     shipped.fulfillment_status = Some("fulfilled".into());
     assert!(!shipped.can_cancel(&writer));
 
+    let rows: Vec<_> = placed
+        .totals()
+        .rows
+        .into_iter()
+        .map(|r| (r.label, r.amount))
+        .collect();
     assert_eq!(
-        placed.totals(),
-        vec![("Subtotal", "50.00".to_owned()), ("Tax", "2.50".to_owned())]
+        rows,
+        [
+            ("Subtotal".to_owned(), "50.00".to_owned()),
+            ("Tax".to_owned(), "2.50".to_owned())
+        ]
     );
 
     let (fake, client) = signed_in();
@@ -797,4 +806,72 @@ fn order_reloads_hold_the_page_and_never_overwrite_newer_data() {
         show_order(detail, failed);
         assert!(detail.state.with_untracked(|s| matches!(s, Some(Err(_)))));
     });
+}
+
+#[test]
+fn typed_totals_add_up_to_the_total() {
+    let mut value = order("a", "placed", "pending");
+    for (key, field) in [
+        ("delivery_total", json!("5.00")),
+        ("discount_total", json!("10.00")),
+        ("fee_total", json!("1.50")),
+        ("additional_tax_total", json!("4.00")),
+        ("included_tax_total", json!("0.00")),
+        ("total", json!("50.50")),
+        ("amount_due", json!("1.50")),
+        (
+            "discounts",
+            json!([{ "id": "d1", "label": "Spring", "amount": "10.00" }]),
+        ),
+        (
+            "fees",
+            json!([{ "id": "f1", "label": "Handling", "amount": "1.50" }]),
+        ),
+        (
+            "tax_lines",
+            json!([{ "id": "t1", "name": "Sales 10%", "rate": "0.1", "amount": "4.00", "included": false }]),
+        ),
+    ] {
+        value[key] = field;
+    }
+    let totals = parse(value.clone()).totals();
+    let labels: Vec<_> = totals.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Subtotal", "Spring", "Handling", "Delivery", "Sales 10%"]
+    );
+    let cents = |amount: &str| amount.replace('.', "").parse::<i64>().unwrap();
+    let sum: i64 = totals
+        .rows
+        .iter()
+        .map(|r| {
+            if r.discount {
+                -cents(&r.amount)
+            } else {
+                cents(&r.amount)
+            }
+        })
+        .sum();
+    assert_eq!(sum, cents(&totals.total));
+    assert_eq!(totals.included_tax, None);
+    let html = Owner::new().with(|| totals.view().to_html());
+    assert!(html.contains("−USD 10.00"));
+    assert!(html.contains("Amount due") && html.contains("USD 1.50"));
+    assert!(!html.contains(t("order.totals_empty")));
+
+    value["tax_lines"] =
+        json!([{ "id": "t1", "name": "VAT", "rate": "0.2", "amount": "8.00", "included": true }]);
+    value["additional_tax_total"] = json!("0.00");
+    value["included_tax_total"] = json!("8.00");
+    value["amount_due"] = json!("0.00");
+    let totals = parse(value).totals();
+    assert!(totals.rows.iter().all(|r| r.label != "VAT"));
+    let html = Owner::new().with(|| totals.view().to_html());
+    assert!(html.contains("Includes USD 8.00 tax"));
+    assert!(!html.contains("Amount due"));
+
+    let mut plain = order("b", "placed", "paid");
+    plain["additional_tax_total"] = json!("0.00");
+    let html = Owner::new().with(|| parse(plain).totals().view().to_html());
+    assert!(html.contains("No discounts, fees, or taxes on this order."));
 }

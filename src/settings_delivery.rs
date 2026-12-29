@@ -411,28 +411,37 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
     let groups: Vec<_> = [
         (
             t("settings.selling"),
-            Route::PaymentMethods,
-            crate::settings_payments::PAGE,
-            t("settings.payments"),
+            vec![
+                (
+                    Route::PaymentMethods,
+                    crate::settings_payments::PAGE,
+                    t("settings.payments"),
+                ),
+                (Route::Taxes, crate::settings_taxes::PAGE, t("taxes.title")),
+            ],
         ),
         (
             t("settings.shipping"),
-            Route::Delivery,
-            PAGE,
-            t("delivery.title"),
+            vec![(Route::Delivery, PAGE, t("delivery.title"))],
         ),
     ]
     .into_iter()
-    .filter(|(_, route, ..)| route.allowed(&tenant.permissions))
-    .map(|(group, _, path, label)| {
-        let href = tenant.href(path);
-        view! {
-            <Card title=group>
-                <ul class="store-list">
-                    <li><a href=href>{label}</a></li>
-                </ul>
-            </Card>
-        }
+    .filter_map(|(group, entries)| {
+        let links: Vec<_> = entries
+            .into_iter()
+            .filter(|(route, ..)| route.allowed(&tenant.permissions))
+            .map(|(_, path, label)| {
+                let href = tenant.href(path);
+                view! { <li><a href=href>{label}</a></li> }
+            })
+            .collect();
+        (!links.is_empty()).then(|| {
+            view! {
+                <Card title=group>
+                    <ul class="store-list">{links}</ul>
+                </Card>
+            }
+        })
     })
     .collect();
     view! {

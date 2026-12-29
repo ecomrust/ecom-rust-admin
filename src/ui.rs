@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use ecom_dashboard_core::ClientError;
-use ecom_ui::{ErrorState, Skeleton, TableSkeleton};
+use ecom_ui::{ErrorState, Skeleton, TableSkeleton, format_money};
 use leptos::prelude::*;
 use leptos::reactive::owner::WeakOwner;
 use leptos::task::spawn_local;
+use serde::Deserialize;
 
 use crate::locale::t;
 
@@ -657,4 +658,152 @@ where
             *current = saved;
         }
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Adjustment {
+    pub label: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaxLine {
+    pub name: String,
+    pub amount: String,
+    pub included: bool,
+}
+
+/// The typed lines and balances a purchase detail carries beside its totals.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Adjustments {
+    pub discount_total: String,
+    pub fee_total: String,
+    pub included_tax_total: String,
+    pub additional_tax_total: String,
+    pub amount_due: String,
+    pub discounts: Vec<Adjustment>,
+    pub fees: Vec<Adjustment>,
+    pub tax_lines: Vec<TaxLine>,
+}
+
+/// One row above the total. A discount's amount is a magnitude taken off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TotalRow {
+    pub label: String,
+    pub amount: String,
+    pub discount: bool,
+}
+
+/// The typed totals contract: rows that sum to the total, then what follows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Totals {
+    pub currency: String,
+    pub rows: Vec<TotalRow>,
+    pub total: String,
+    pub included_tax: Option<String>,
+    pub amount_due: Option<String>,
+    pub plain: bool,
+}
+
+impl Totals {
+    pub fn new(currency: &str, items: &str, delivery: &str, total: &str, a: &Adjustments) -> Self {
+        use crate::orders::is_zero;
+        let some = |amount: &str| (!is_zero(amount)).then(|| amount.to_owned());
+        let row = |label: &str, amount: &str, discount: bool| TotalRow {
+            label: label.into(),
+            amount: amount.into(),
+            discount,
+        };
+        // A purchase stored before typed lines keeps its aggregate rows.
+        let lines = |lines: &[Adjustment], label: &str, sum: &str, discount: bool| {
+            if lines.is_empty() {
+                return some(sum)
+                    .map(|s| row(label, &s, discount))
+                    .into_iter()
+                    .collect();
+            }
+            lines
+                .iter()
+                .map(|l| row(&l.label, &l.amount, discount))
+                .collect::<Vec<_>>()
+        };
+        let mut rows = vec![row(t("order.subtotal"), items, false)];
+        rows.extend(lines(
+            &a.discounts,
+            t("order.discount"),
+            &a.discount_total,
+            true,
+        ));
+        rows.extend(lines(&a.fees, t("order.fee"), &a.fee_total, false));
+        if !is_zero(delivery) {
+            rows.push(row(t("order.delivery"), delivery, false));
+        }
+        let taxes: Vec<Adjustment> = a
+            .tax_lines
+            .iter()
+            .filter(|l| !l.included)
+            .map(|l| Adjustment {
+                label: l.name.clone(),
+                amount: l.amount.clone(),
+            })
+            .collect();
+        rows.extend(lines(
+            &taxes,
+            t("order.tax"),
+            &a.additional_tax_total,
+            false,
+        ));
+        Self {
+            currency: currency.into(),
+            plain: rows.len() == 1 + usize::from(!is_zero(delivery))
+                && is_zero(&a.included_tax_total),
+            rows,
+            total: total.into(),
+            included_tax: some(&a.included_tax_total),
+            amount_due: some(&a.amount_due),
+        }
+    }
+
+    pub fn view(self) -> impl IntoView + use<> {
+        let currency = self.currency;
+        let money = move |amount: &str| format_money(amount, &currency);
+        let line = |label: String, amount: String, class: Option<&'static str>| {
+            view! {
+                <div class=class>
+                    <dt class="breakable">{label}</dt>
+                    <dd><span class="eu-money">{amount}</span></dd>
+                </div>
+            }
+        };
+        let rows = self
+            .rows
+            .into_iter()
+            .map(|r| {
+                let amount = money(&r.amount);
+                line(
+                    r.label,
+                    if r.discount {
+                        format!("−{amount}")
+                    } else {
+                        amount
+                    },
+                    None,
+                )
+            })
+            .collect_view();
+        let included = self
+            .included_tax
+            .map(|a| t("order.included_tax").replace("{amount}", &money(&a)));
+        let due = self.amount_due.map(|a| money(&a));
+        view! {
+            <dl class="totals">
+                {rows}
+                {line(t("order.total").into(), money(&self.total), Some("sum"))}
+            </dl>
+            {included.map(|note| view! { <p class="eu-label">{note}</p> })}
+            {due.map(|due| view! { <dl class="totals">{line(t("order.amount_due").into(), due, None)}</dl> })}
+            {self.plain.then(|| view! { <p class="eu-label">{t("order.totals_empty")}</p> })}
+        }
+    }
 }

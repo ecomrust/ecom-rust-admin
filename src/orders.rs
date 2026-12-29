@@ -12,8 +12,8 @@ use crate::product_form::is_price;
 use crate::products::{load_with, tenant};
 use crate::settings_delivery::type_label;
 use crate::ui::{
-    Badge, Banner, Card, Checkbox, CopyButton, Copyable, EmptyState, Fields, Header, Load, date,
-    error_for, field_errors, known_error, write_error,
+    Adjustments, Badge, Banner, Card, Checkbox, CopyButton, Copyable, EmptyState, Fields, Header,
+    Load, Totals, date, error_for, field_errors, known_error, write_error,
 };
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -27,9 +27,9 @@ pub struct Order {
     pub currency: String,
     pub item_total: String,
     pub delivery_total: String,
-    pub discount_total: String,
-    pub additional_tax_total: String,
     pub total: String,
+    #[serde(flatten)]
+    pub adjustments: Adjustments,
     pub total_quantity: i32,
     pub completed_at: Option<String>,
     pub canceled_at: Option<String>,
@@ -91,19 +91,15 @@ impl Order {
         self.status == "draft"
     }
 
-    /// Totals in display order, leaving out zero discounts and taxes.
-    pub fn totals(&self) -> Vec<(&'static str, String)> {
-        let mut rows = vec![(t("order.subtotal"), self.item_total.clone())];
-        for (label, amount) in [
-            (t("order.discount"), &self.discount_total),
-            (t("order.delivery"), &self.delivery_total),
-            (t("order.tax"), &self.additional_tax_total),
-        ] {
-            if !is_zero(amount) {
-                rows.push((label, amount.clone()));
-            }
-        }
-        rows
+    /// The typed totals of this order.
+    pub fn totals(&self) -> Totals {
+        Totals::new(
+            &self.currency,
+            &self.item_total,
+            &self.delivery_total,
+            &self.total,
+            &self.adjustments,
+        )
     }
 }
 
@@ -439,9 +435,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                     (None, None) => format!("{} {}", t("order.started_at"), date(&order.created_at, &context.timezone)),
                 };
                 let unsettled = payment_notice(&order.payment_status);
-                let rows = order.totals().into_iter().map(|(label, amount)| view! {
-                    <div><dt>{label}</dt><dd>{money(amount)}</dd></div>
-                }).collect_view();
+                let totals = order.totals().view();
                 let lines = order.items.clone().into_iter().map(|line| view! {
                     <tr>
                         <td class="wrap">
@@ -494,12 +488,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                     </Card>
                     {card}
                     <div class="pair wide">
-                        <Card title=t("order.totals")>
-                            <dl class="totals">
-                                {rows}
-                                <div class="sum"><dt>{t("order.total")}</dt><dd>{money(order.total.clone())}</dd></div>
-                            </dl>
-                        </Card>
+                        <Card title=t("order.totals")>{totals}</Card>
                         {billing.map(|billing| billing.card(order.payment_status.clone(), unsettled))}
                     </div>
                     {returned.map(|list| {
