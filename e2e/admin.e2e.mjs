@@ -1172,11 +1172,20 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.see("The payment provider is unavailable. Try again in a moment.");
   await page.intercepting(null);
   await checkLayouts("capture-refused");
+  const tracking = 'form[aria-label="Edit tracking"]';
+  await page.rewriting((req, body) => (req.url.endsWith("/fulfillments")
+    ? { ...body, data: body.data.map((f) => ({ ...f, status: "fulfilled", delivered_at: null })) }
+    : null));
+  await page.reload();
+  await page.click("Edit tracking", 'section[aria-label="Fulfillment"]');
+  await page.fill("#tracking-number", "typed");
   await page.click("Capture payment", card);
   await until("capture form", () => page.exists(capture));
   await page.click("Capture payment", capture);
   await page.click("Capture payment", "dialog[open]");
   await page.see("Payment captured.");
+  assert.equal(await page.exists(tracking), false);
+  await page.rewriting(null);
   await badge("paid");
   await page.see("Issue refund");
   assert.equal(await page.disabled("Capture payment"), undefined);

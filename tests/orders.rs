@@ -540,4 +540,14 @@ fn refunds_need_read_refunds_and_render() {
     );
     let err = block_on(cancel(&api, "a")).unwrap_err();
     assert_eq!(payment_error(&err, "banner", &[]), t("refund.exceeds"));
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "currency_mismatch", "message": "no" } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    assert_eq!(
+        payment_error(&err, "banner", &[]),
+        t("error.currency_mismatch")
+    );
 }

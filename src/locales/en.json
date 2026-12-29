@@ -483,6 +483,7 @@
   "error.payment_failed": "The payment provider refused this change. Check the payment's status before trying again.",
   "error.provider_unavailable": "The payment provider is unavailable. Try again in a moment.",
   "error.capture_owed": "This capture is more than the order owes.",
+  "error.currency_mismatch": "This payment's currency differs from the order's currency, so it cannot be refunded here.",
   "error.payment_changed": "This payment changed since you opened it. Its current status is shown.",
   "refund.title": "Refunds",
   "refund.empty": "No refunds issued",

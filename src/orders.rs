@@ -344,7 +344,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         }
     });
     if let (Some(billing), Some(shipping)) = (billing.as_mut(), shipping) {
-        billing.others = Some((shipping.error, shipping.notice));
+        billing.others = Some((shipping.error, shipping.notice, shipping.panel));
     }
     let billing = billing;
     let back = tenant.href("orders");
@@ -1249,6 +1249,7 @@ impl Shipping {
             }
         });
         let busy = self.busy;
+        let doing = Signal::derive(move || self.doing.with(Option::is_some));
         view! {
             <div class="stack divider">
                 <h3>{label}</h3>
@@ -1300,8 +1301,8 @@ impl Shipping {
                             <Checkbox legend=t("fulfillment.customer") label=t("fulfillment.notify") value=form.notify disabled=busy/>
                             <div class="actions">
                                 {self.close_button()}
-                                <Button submit=true loading=busy>
-                                    {move || if busy.get() { t("fulfillment.fulfilling") } else { label }}
+                                <Button submit=true disabled=busy loading=doing>
+                                    {move || if doing.get() { t("fulfillment.fulfilling") } else { label }}
                                 </Button>
                             </div>
                         </form>
@@ -1320,6 +1321,7 @@ impl Shipping {
         crate::inventory::focus_later("tracking-number".into());
         let id = StoredValue::new(f.id);
         let busy = self.busy;
+        let doing = Signal::derive(move || self.doing.with(Option::is_some));
         let accent = self
             .list
             .state
@@ -1352,8 +1354,8 @@ impl Shipping {
                 {form.tracking.fields(form.errors, busy, true)}
                 <div class="actions">
                     {self.close_button()}
-                    <Button variant=variant submit=true loading=busy>
-                        {move || if busy.get() { t("fulfillment.saving_tracking") } else { t("fulfillment.save_tracking") }}
+                    <Button variant=variant submit=true disabled=busy loading=doing>
+                        {move || if doing.get() { t("fulfillment.saving_tracking") } else { t("fulfillment.save_tracking") }}
                     </Button>
                 </div>
             </form>
@@ -1485,6 +1487,7 @@ pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String 
         ("capture_in_flight", t("error.payment_in_progress")),
         ("refund_amount_exceeds_balance", t("refund.exceeds")),
         ("payment_not_refundable", t("error.payment_changed")),
+        ("currency_mismatch", t("error.currency_mismatch")),
         ("payment_failed", t("error.payment_failed")),
         ("provider_unavailable", t("error.provider_unavailable")),
         ("capture_exceeds_payment_amount", t("payment.capture_full")),
@@ -1580,7 +1583,12 @@ struct Billing {
     order_error: RwSignal<Option<String>>,
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
-    others: Option<(RwSignal<Option<String>>, RwSignal<Option<String>>)>,
+    /// The fulfillment card's messages and open form.
+    others: Option<(
+        RwSignal<Option<String>>,
+        RwSignal<Option<String>>,
+        RwSignal<Option<FulfillmentPanel>>,
+    )>,
 }
 
 impl Billing {
@@ -1616,9 +1624,11 @@ impl Billing {
         self.doing.set(Some((action, payment.clone())));
         self.order_error.set(None);
         self.clear();
-        if let Some((error, notice)) = self.others {
+        if let Some((error, notice, panel)) = self.others {
             error.set(None);
             notice.set(None);
+            // Refreshing the order would reset what was typed in a fulfillment form.
+            panel.set(None);
         }
         let (api, order) = (self.api.get_value(), self.order.get_value());
         let call = action.call(&order, &payment, amount);
