@@ -8,7 +8,7 @@ use ecom_rust_admin::orders::{
     AmountForm, FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, PaymentAction,
     TrackingForm, amount_like, cancel, cancel_refusal, fulfillment_error, fulfillment_summary,
     fulfillments, open_panel, order_rows, orders, payment_error, payment_list, payment_notice,
-    payments, stale,
+    payments, refund_rows, refunds, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -439,4 +439,105 @@ fn capture_defaults_to_the_full_amount() {
     );
     let err = block_on(cancel(&client.store("s1"), "a")).unwrap_err();
     assert_eq!(payment_error(&err, "banner", &[]), t("payment.unknown"));
+}
+
+#[test]
+fn refunds_stay_within_the_refundable_balance() {
+    use PaymentAction::Refund;
+    let mut pay = flagged("completed", false, false);
+    pay.refundable_amount = "20.00".into();
+    let refunder = perms(&["read_payments", "write_refunds"]);
+    assert_eq!(pay.actions(&refunder), [Refund]);
+    assert!(
+        pay.actions(&perms(&["write_payments", "read_refunds"]))
+            .is_empty()
+    );
+    let mut spent = pay.clone();
+    spent.refundable_amount = "0.00".into();
+    assert!(spent.actions(&refunder).is_empty());
+
+    Owner::new().with(|| {
+        let form = AmountForm::new();
+        form.reset(Refund, &pay);
+        assert_eq!(form.amount.get_untracked(), "");
+        for (typed, key) in [
+            ("", "payment.amount_invalid"),
+            ("0", "payment.amount_invalid"),
+            ("20.01", "refund.exceeds"),
+            ("100", "refund.exceeds"),
+        ] {
+            form.amount.set(typed.into());
+            assert_eq!(form.check(Refund, &pay), None);
+            assert_eq!(form.errors.get_untracked()["amount"], t(key));
+        }
+        form.amount.set("9.5".into());
+        assert_eq!(form.check(Refund, &pay).as_deref(), Some("9.50"));
+        form.amount.set("20".into());
+        let amount = form.check(Refund, &pay).unwrap();
+        let call = Refund.call("a", "pay1", &amount);
+        assert_eq!(call.path, "/orders/a/refunds");
+        assert_eq!(
+            call.body.unwrap(),
+            json!({ "payment_id": "pay1", "amount": "20.00" })
+        );
+        assert_eq!(
+            Refund.confirmation(&pay, &amount),
+            "USD 20.00 will be refunded to Pay later. This cannot be undone."
+        );
+    });
+    assert_eq!(
+        Refund.outcome("completed", false),
+        ("Refund issued.", false)
+    );
+    assert_eq!(
+        Refund.outcome("requested", false),
+        ("Refund in progress.", false)
+    );
+    assert_eq!(
+        Refund.outcome("failed", false),
+        (t("refund.issue_error"), true)
+    );
+}
+
+#[test]
+fn refunds_need_read_refunds_and_render() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    assert_eq!(
+        block_on(refunds(&api, &perms(&["read_payments"]), "a")),
+        Ok(None)
+    );
+    assert!(fake.keys().is_empty());
+    fake.reply(
+        "GET /orders/a/refunds",
+        200,
+        json!({ "data": [
+            { "id": "r1", "payment_id": "pay1", "amount": "9.50", "currency": "USD", "status": "completed",
+              "outcome_unknown": false, "created_at": "2026-12-29T05:56:10.000Z" },
+            { "id": "r2", "payment_id": "pay1", "amount": "1.00", "currency": "USD", "status": "requested",
+              "outcome_unknown": true, "created_at": "2026-12-29T06:56:10.000Z" }
+        ], "meta": { "has_more": false } }),
+    );
+    let list = block_on(refunds(&api, &perms(&["read_refunds"]), "a"))
+        .unwrap()
+        .unwrap();
+    let html = Owner::new().with(|| refund_rows(list, "UTC").to_html());
+    for text in [
+        "Amount",
+        "Status",
+        "Date",
+        "USD 9.50",
+        "completed",
+        "outcome_unknown",
+        "2026",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "refund_amount_exceeds_balance", "message": "no" } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    assert_eq!(payment_error(&err, "banner", &[]), t("refund.exceeds"));
 }

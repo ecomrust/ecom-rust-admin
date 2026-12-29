@@ -460,7 +460,7 @@ async function run() {
   const processing = (unknown) => (req, body) => {
     if (req.url.endsWith("/orders")) return { data: body.data.map((o) => ({ ...o, status: "draft", payment_status: "processing", completed_at: null })) };
     if (req.url.endsWith(`/orders/${order.id}`)) return { ...body, status: "draft", payment_status: "processing", completed_at: null };
-    if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, status: "processing", outcome_unknown: unknown })) };
+    if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, status: "processing", outcome_unknown: unknown, can_capture: false, can_void: false })) };
     return null;
   };
   await page.rewriting(processing(false));
@@ -469,6 +469,8 @@ async function run() {
   await page.click(order.number);
   await page.see("Payment is still being confirmed.");
   assert.equal(await page.disabled("Cancel order"), undefined);
+  assert.equal(await page.disabled("Capture payment"), undefined);
+  assert.equal(await page.disabled("Void payment"), undefined);
   await page.rewriting(processing(true));
   await page.reload();
   await page.see("Payment outcome is unknown.");
@@ -481,6 +483,7 @@ async function run() {
   await page.settled();
   assert.equal(page.requests.some((r) => r.url.endsWith("/payments")), false);
   assert.equal(page.requests.some((r) => r.url.endsWith("/fulfillments")), false);
+  assert.equal(page.requests.some((r) => r.url.endsWith("/refunds")), false);
   assert.equal(await page.disabled("Cancel order"), undefined);
   await page.goto(`${kernel.origin}${productPath}`);
   await until("read-only editor", () => page.eval(() => document.querySelector("#name")?.disabled));
@@ -549,7 +552,8 @@ async function run() {
   assert.equal(await page.disabled("Fulfill items"), undefined);
 
   await deliverySettings({ store, base });
-  await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  const shipped = await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  await payments({ store, base, orders: shipped });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -1118,4 +1122,177 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await loadFails("/fulfillments", otherUrl, "Could not load fulfillments. Retry to manage shipping for this order.");
   await page.see("OTHER");
   assert.ok(await page.exists(card));
+  return [order, other];
+}
+
+async function payments({ store, base, orders: [order, other] }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/orders/${order.id}`;
+  const card = 'section[aria-label="Payment"]';
+  const capture = 'form[aria-label="Capture payment"]';
+  const refund = 'form[aria-label="Issue refund"]';
+  const payment = async (o = order) => (await api("GET", `/admin/orders/${o.id}/payments`, staff)).data[0];
+  const refunds = async () => (await api("GET", `/admin/orders/${order.id}/refunds`, staff)).data;
+  const badge = (want) => until(`order ${want}`, () => page.eval((want) => [...document.querySelectorAll(".page-header .eu-badge")].some((b) => b.innerText === want), want));
+  const closed = () => until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  const refuse = (method, suffix, status, code) => page.intercepting((req) => (req.method === method && req.url.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+  const { amount } = await payment();
+  const full = `USD ${amount}`;
+
+  step("capture payment");
+  await page.goto(url);
+  await page.see("No refunds issued");
+  await page.see("Capture payment");
+  assert.equal(await accents(), 0);
+  await checkLayouts("payment-actions");
+
+  await page.click("Capture payment", card);
+  await page.see("Enter the amount to collect from this payment.");
+  assert.equal(await page.value("#payment-amount"), amount);
+  await until("amount focused", () => page.eval(() => document.activeElement?.id === "payment-amount"));
+  await page.fill("#payment-amount", "1");
+  await page.click("Capture payment", capture);
+  await page.see("Only the full payment amount can be captured.");
+  assert.equal(await page.exists("dialog[open]"), false);
+  await checkLayouts("capture-error");
+  await page.fill("#payment-amount", amount);
+  await page.click("Capture payment", capture);
+  await page.see(`${full} will be collected through Pay later.`);
+  assert.equal(await page.eval(() => document.querySelector('dialog[open] .eu-button:last-child').dataset.variant), "default");
+  await checkLayouts("capture-confirm");
+  await page.click("Leave uncaptured", "dialog[open]");
+  await closed();
+  assert.equal((await payment()).status, "pending");
+
+  await refuse("POST", "/capture", 503, "provider_unavailable");
+  await page.click("Capture payment", capture);
+  await page.click("Capture payment", "dialog[open]");
+  await page.see("The payment provider is unavailable. Try again in a moment.");
+  await page.intercepting(null);
+  await checkLayouts("capture-refused");
+  await page.click("Capture payment", card);
+  await until("capture form", () => page.exists(capture));
+  await page.click("Capture payment", capture);
+  await page.click("Capture payment", "dialog[open]");
+  await page.see("Payment captured.");
+  await badge("paid");
+  await page.see("Issue refund");
+  assert.equal(await page.disabled("Capture payment"), undefined);
+  assert.equal((await payment()).status, "completed");
+
+  step("refund payment");
+  await refuse("GET", "/payments", 500, "internal_error");
+  await page.click("Issue refund", card);
+  await page.see("Could not load refundable payments. Retry to issue a refund.");
+  await checkLayouts("refund-load-error");
+  await page.intercepting(null);
+  await page.click("Retry load", card);
+  await page.see(`Enter the amount to return to the customer. Up to ${full} can be refunded.`);
+  await until("refund focused", () => page.eval(() => document.activeElement?.id === "payment-amount"));
+  await page.click("Issue refund", refund);
+  await page.see("Enter an amount above zero in this currency.");
+  await page.fill("#payment-amount", "100000");
+  await page.click("Issue refund", refund);
+  await page.see("The refund is more than the remaining balance. Enter a smaller amount.");
+  await checkLayouts("refund-error");
+  await page.viewport(375, 812);
+  await page.fill("#payment-amount", "10");
+  await page.click("Issue refund", refund);
+  await page.see("USD 10.00 will be refunded to Pay later. This cannot be undone.");
+  await page.key("Escape");
+  await closed();
+  assert.equal((await refunds()).length, 0);
+  await page.click("Issue refund", refund);
+  await page.click("Issue refund", "dialog[open]");
+  await page.see("Refund issued.");
+  await badge("partially_refunded");
+  await until("refund listed", () => page.eval(() => document.querySelector('section[aria-label="Refunds"] tbody')?.innerText.includes("USD 10.00")));
+  assert.equal(await page.disabled("Void payment"), undefined);
+  await checkLayouts("refunds");
+
+  const left = (await payment()).refundable_amount;
+  await page.click("Issue refund", card);
+  await page.see(`Up to USD ${left} can be refunded.`);
+  await api("POST", `/admin/orders/${order.id}/refunds`, staff, { payment_id: (await payment()).id, amount: "1.00" });
+  const rest = (await payment()).refundable_amount;
+  await page.fill("#payment-amount", left);
+  await page.click("Issue refund", refund);
+  await page.click("Issue refund", "dialog[open]");
+  await page.see("The refund is more than the remaining balance. Enter a smaller amount.");
+  await page.see(`Up to USD ${rest} can be refunded.`);
+  assert.equal(await page.value("#payment-amount"), left);
+  await checkLayouts("refund-stale");
+  await page.fill("#payment-amount", rest);
+  await page.click("Issue refund", refund);
+  await page.click("Issue refund", "dialog[open]");
+  await page.see("Refund issued.");
+  await badge("refunded");
+  await until("three refunds", () => page.eval(() => document.querySelectorAll('section[aria-label="Refunds"] tbody tr').length === 3));
+  assert.equal(await page.disabled("Issue refund"), undefined);
+
+  step("void payment");
+  const otherUrl = `${base}/orders/${other.id}`;
+  await page.goto(otherUrl);
+  await page.click("Capture payment", card);
+  await page.fill("#payment-amount", "5");
+  await page.click("Mark delivered", 'section[aria-label="Fulfillment"]');
+  await page.see("Fulfillment marked delivered.");
+  assert.equal(await page.value("#payment-amount"), "5");
+  await page.click("Close form", capture);
+  await page.viewport(375, 812);
+  await page.click("Void payment", card);
+  await page.see("This releases the payment and the customer will not be charged for it.");
+  await checkLayouts("void-confirm");
+  await page.click("Keep payment", "dialog[open]");
+  await closed();
+  await refuse("POST", "/void", 500, "internal_error");
+  await page.click("Void payment", card);
+  await page.click("Void payment", "dialog[open]");
+  await page.see("Could not void this payment. Reload the payment to check its status before trying again.");
+  await page.intercepting(null);
+  await checkLayouts("void-error");
+  await page.viewport(375, 812);
+  await page.click("Void payment", card);
+  await page.click("Void payment", "dialog[open]");
+  await page.see("Payment voided.");
+  assert.equal((await payment(other)).status, "void");
+  assert.equal(await page.disabled("Void payment"), undefined);
+  assert.equal(await page.disabled("Capture payment"), undefined);
+  await checkLayouts("payment-voided");
+
+  step("payment permissions and states");
+  await page.rewriting((req, body) => (req.url.endsWith("/payments")
+    ? { ...body, data: body.data.map((p) => ({ ...p, status: "processing", can_capture: true, can_void: true })) }
+    : null));
+  await page.reload();
+  await page.see("Payment is still being confirmed.");
+  await page.see("Capture payment");
+  await checkLayouts("payment-reclaimable");
+  await page.rewriting((req, body) => (req.url.endsWith("/payments")
+    ? { ...body, data: body.data.map((p) => ({ ...p, status: "processing", outcome_unknown: true, can_capture: true, can_void: true })) }
+    : null));
+  await page.reload();
+  await page.see("Payment outcome is unknown.");
+  assert.equal(await page.disabled("Capture payment"), undefined);
+  assert.equal(await page.disabled("Void payment"), undefined);
+  await page.rewriting((req, body) => (req.url.endsWith("/payments") ? { ...body, data: [] } : null));
+  await page.reload();
+  await page.see("No payments recorded.");
+  await checkLayouts("payment-empty");
+  await page.rewriting((req, body) => {
+    if (req.url.endsWith("/me")) return { ...body, permissions: ["read_orders", "read_payments", "read_refunds"] };
+    if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, can_capture: true, can_void: true, refundable_amount: p.amount })) };
+    return null;
+  });
+  await page.goto(url);
+  await until("read-only refunds", () => page.exists('section[aria-label="Refunds"] tbody'));
+  await page.see("Pay later");
+  assert.equal(await page.exists(`${card} button`), false);
+  await page.rewriting(null);
+  await loadFails("/refunds", url, "Could not load refunds. Retry to view them.");
+  await until("refunds again", () => page.exists('section[aria-label="Refunds"] tbody'));
+  await page.click("Back to orders");
+  await until("list shows refunded", () => page.eval((n) => [...document.querySelectorAll("tbody tr")].some((r) => r.innerText.includes(n) && r.innerText.includes("refunded")), order.number));
 }

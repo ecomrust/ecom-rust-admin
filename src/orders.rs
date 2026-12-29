@@ -64,6 +64,8 @@ pub struct Payment {
     pub can_capture: bool,
     #[serde(default)]
     pub can_void: bool,
+    #[serde(default)]
+    pub refundable_amount: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -129,6 +131,12 @@ impl Payment {
         let writer = permissions.can("write_payments");
         [
             (PaymentAction::Capture, writer && self.can_capture),
+            (
+                PaymentAction::Refund,
+                permissions.can("write_refunds")
+                    && is_price(&self.refundable_amount)
+                    && !is_zero(&self.refundable_amount),
+            ),
             (PaymentAction::Void, writer && self.can_void),
         ]
         .into_iter()
@@ -268,7 +276,32 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let api = StoredValue::new(tenant.api.clone());
     let order_id = StoredValue::new(id.clone());
+    let returned = tenant.permissions.can("read_refunds").then(|| {
+        let permissions = tenant.permissions.clone();
+        let id = id.clone();
+        load_with(tenant.api.clone(), move |api| {
+            let permissions = permissions.clone();
+            let id = id.clone();
+            async move { Ok(refunds(&api, &permissions, &id).await?.unwrap_or_default()) }
+        })
+    });
+    let panel = RwSignal::new(None);
     let mut billing = paid.map(|list| Billing {
+        refunds: returned,
+        balance: {
+            let path = format!("/orders/{}/payments", encode(&id));
+            let api = tenant.api.clone();
+            Load::new(move || {
+                let (api, path) = (api.clone(), path.clone());
+                let wanted = matches!(panel.get_untracked(), Some((PaymentAction::Refund, _)));
+                async move {
+                    if !wanted {
+                        return Ok(Vec::new());
+                    }
+                    api::list::<Payment>(&api, &path).await
+                }
+            })
+        },
         api,
         order: order_id,
         detail,
@@ -276,7 +309,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         permissions: StoredValue::new(tenant.permissions.clone()),
         busy,
         doing: RwSignal::new(None),
-        panel: RwSignal::new(None),
+        panel,
         form: AmountForm::new(),
         order_error: error,
         error: RwSignal::new(None),
@@ -357,6 +390,9 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                     if let Some(billing) = billing {
                         billing.panel.set(None);
                         billing.list.reload();
+                    }
+                    if let Some(returned) = returned {
+                        returned.reload();
                     }
                 }
                 Err(err) if refused => {
@@ -447,6 +483,19 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                         </Card>
                         {billing.map(|billing| billing.card(order.payment_status.clone(), unsettled))}
                     </div>
+                    {returned.map(|list| {
+                        let timezone = context.timezone.clone();
+                        view! {
+                            <Card title=t("refund.title")>
+                                {list.view_as(Some(3), t("refund.loading"), t("refund.error"), move |rows: Vec<Refund>| {
+                                    if rows.is_empty() {
+                                        return view! { <EmptyState heading=t("refund.empty") body=t("refund.empty_body")/> }.into_any();
+                                    }
+                                    refund_rows(rows, &timezone).into_any()
+                                })}
+                            </Card>
+                        }
+                    })}
                 }
             })}
             <ConfirmDialog
@@ -1316,6 +1365,7 @@ impl Shipping {
 pub enum PaymentAction {
     Capture,
     Void,
+    Refund,
 }
 
 impl PaymentAction {
@@ -1323,6 +1373,7 @@ impl PaymentAction {
         match self {
             Self::Capture => t("payment.capture"),
             Self::Void => t("payment.void"),
+            Self::Refund => t("refund.issue"),
         }
     }
 
@@ -1330,6 +1381,7 @@ impl PaymentAction {
         match self {
             Self::Capture => t("payment.capturing"),
             Self::Void => t("payment.voiding"),
+            Self::Refund => t("refund.issuing"),
         }
     }
 
@@ -1337,22 +1389,24 @@ impl PaymentAction {
         match self {
             Self::Capture => t("payment.capture_error"),
             Self::Void => t("payment.void_error"),
+            Self::Refund => t("refund.issue_error"),
         }
     }
 
     pub fn confirmation(self, payment: &Payment, amount: &str) -> String {
-        match self {
-            Self::Capture => t("payment.capture_confirm")
-                .replace("{amount}", &payment.money(amount))
-                .replace("{payment method}", &payment.method()),
-            Self::Void => t("payment.void_confirm").into(),
-        }
+        let copy = match self {
+            Self::Capture => t("payment.capture_confirm"),
+            Self::Refund => t("refund.confirm"),
+            Self::Void => return t("payment.void_confirm").into(),
+        };
+        copy.replace("{amount}", &payment.money(amount))
+            .replace("{payment method}", &payment.method())
     }
 
     fn dismiss(self) -> &'static str {
         match self {
             Self::Capture => t("payment.leave_uncaptured"),
-            Self::Void => t("payment.keep"),
+            Self::Void | Self::Refund => t("payment.keep"),
         }
     }
 
@@ -1367,6 +1421,11 @@ impl PaymentAction {
         match self {
             Self::Capture => Call::new("POST", path("capture"), Some(json!({ "amount": amount }))),
             Self::Void => Call::new("POST", path("void"), None),
+            Self::Refund => Call::new(
+                "POST",
+                format!("/orders/{}/refunds", encode(order)),
+                Some(json!({ "payment_id": payment, "amount": amount })),
+            ),
         }
     }
 
@@ -1376,7 +1435,9 @@ impl PaymentAction {
             _ if unknown => (t("payment.unknown"), true),
             (Self::Capture, "completed") => (t("payment.captured"), false),
             (Self::Void, "void") => (t("payment.voided"), false),
-            (_, "processing") => (t("payment.requested"), false),
+            (Self::Refund, "completed") => (t("refund.issued"), false),
+            (Self::Refund, "requested") => (t("refund.requested"), false),
+            (Self::Capture | Self::Void, "processing") => (t("payment.requested"), false),
             _ => (self.failure(), true),
         }
     }
@@ -1421,6 +1482,9 @@ pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String 
     let known = [
         ("provider_outcome_unknown", t("payment.unknown")),
         ("payment_in_progress", t("error.payment_in_progress")),
+        ("capture_in_flight", t("error.payment_in_progress")),
+        ("refund_amount_exceeds_balance", t("refund.exceeds")),
+        ("payment_not_refundable", t("error.payment_changed")),
         ("payment_failed", t("error.payment_failed")),
         ("provider_unavailable", t("error.provider_unavailable")),
         ("capture_exceeds_payment_amount", t("payment.capture_full")),
@@ -1434,7 +1498,7 @@ pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String 
     known_error(err, &known, banner, shown)
 }
 
-/// The amount field of the capture form.
+/// The amount field of the capture and refund forms.
 #[derive(Clone, Copy)]
 pub struct AmountForm {
     pub amount: RwSignal<String>,
@@ -1454,7 +1518,7 @@ impl AmountForm {
     pub fn reset(self, action: PaymentAction, payment: &Payment) {
         self.amount.set(match action {
             PaymentAction::Capture => payment.amount.clone(),
-            PaymentAction::Void => String::new(),
+            PaymentAction::Void | PaymentAction::Refund => String::new(),
         });
         self.errors.set(Fields::new());
         self.error.set(None);
@@ -1464,15 +1528,17 @@ impl AmountForm {
     pub fn check(self, action: PaymentAction, payment: &Payment) -> Option<String> {
         self.errors.set(Fields::new());
         self.error.set(None);
-        let limit = match action {
-            PaymentAction::Capture | PaymentAction::Void => &payment.amount,
-        };
         let checked = match amount_like(&self.amount.get_untracked(), &payment.amount) {
             None => Err(t("payment.amount_invalid")),
-            Some(amount) if action == PaymentAction::Capture && compare(&amount, limit).is_ne() => {
-                Err(t("payment.capture_full"))
-            }
-            Some(amount) => Ok(amount),
+            Some(amount) => match action {
+                PaymentAction::Capture if compare(&amount, &payment.amount).is_ne() => {
+                    Err(t("payment.capture_full"))
+                }
+                PaymentAction::Refund if compare(&amount, &payment.refundable_amount).is_gt() => {
+                    Err(t("refund.exceeds"))
+                }
+                _ => Ok(amount),
+            },
         };
         checked
             .map_err(|message| {
@@ -1504,6 +1570,8 @@ struct Billing {
     order: StoredValue<String>,
     detail: Load<(Context, Order)>,
     list: Load<Vec<Payment>>,
+    refunds: Option<Load<Vec<Refund>>>,
+    balance: Load<Vec<Payment>>,
     permissions: StoredValue<std::sync::Arc<Permissions>>,
     busy: RwSignal<bool>,
     doing: RwSignal<Option<PaymentPanel>>,
@@ -1532,6 +1600,10 @@ impl Billing {
         self.clear();
         self.form.reset(action, payment);
         self.panel.set(Some((action, payment.id.clone())));
+        if action == PaymentAction::Refund {
+            self.balance.state.set(None);
+            self.balance.reload();
+        }
         focus_later("payment-amount".into());
     }
 
@@ -1570,12 +1642,16 @@ impl Billing {
                     (message, false) => self.notice.set(Some(message.into())),
                 },
                 Err(err) => {
-                    let fields = field_errors(&err);
+                    let mut fields = field_errors(&err);
+                    if err.code() == "refund_amount_exceeds_balance" {
+                        fields.insert("amount".into(), t("refund.exceeds").into());
+                    }
                     if still && action != PaymentAction::Void && fields.contains_key("amount") {
                         keep = true;
                         self.form.errors.set(fields);
-                        self.form.error.set(Some(payment_error(
+                        self.form.error.set(Some(known_error(
                             &err,
+                            &[],
                             action.failure(),
                             &["amount"],
                         )));
@@ -1585,10 +1661,15 @@ impl Billing {
                     }
                 }
             }
-            if !keep {
+            if keep {
+                self.balance.state.set(Some(now.clone()));
+            } else {
                 self.panel.set(None);
             }
             self.list.state.set(Some(now));
+            if let Some(refunds) = self.refunds {
+                refunds.reload();
+            }
             match fresh {
                 Ok(order) => show_order(self.detail, order),
                 Err(_) => self.detail.reload(),
@@ -1621,7 +1702,16 @@ impl Billing {
                 && id == p.id
                 && actions.contains(&action)
             {
-                return self.form(action, p).into_any();
+                if action == PaymentAction::Refund {
+                    return self.refund_form(id).into_any();
+                }
+                return view! {
+                    <div class="stack divider">
+                        <h3>{action.label()}</h3>
+                        {self.form(action, p)}
+                    </div>
+                }
+                .into_any();
             }
             let busy = self.busy;
             let buttons = actions
@@ -1689,17 +1779,75 @@ impl Billing {
         }
     }
 
-    fn form(self, action: PaymentAction, payment: Payment) -> impl IntoView {
+    fn close_button(self) -> impl IntoView {
+        view! {
+            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>
+                {t("common.close_form")}
+            </Button>
+        }
+    }
+
+    /// Reads the payment's current balance before offering the refund form.
+    fn refund_form(self, id: String) -> impl IntoView {
+        let id = StoredValue::new(id);
+        let find = move |list: &[Payment]| {
+            id.with_value(|id| {
+                list.iter()
+                    .find(|p| p.id == *id && self.actions(p).contains(&PaymentAction::Refund))
+                    .cloned()
+            })
+        };
+        Effect::new(move |_| {
+            let gone = self.balance.state.with(|s| match s {
+                Some(Ok(list)) if find(list).is_none() => Some(list.clone()),
+                _ => None,
+            });
+            if let Some(list) = gone {
+                self.panel.set(None);
+                self.error.set(Some(t("error.payment_changed").into()));
+                self.list.state.set(Some(Ok(list)));
+                self.detail.reload();
+                if let Some(refunds) = self.refunds {
+                    refunds.reload();
+                }
+            } else if self
+                .balance
+                .state
+                .with_untracked(|s| matches!(s, Some(Ok(_))))
+                && self.form.errors.with_untracked(Fields::is_empty)
+            {
+                focus_later("payment-amount".into());
+            }
+        });
+        view! {
+            <div class="stack divider">
+                <h3>{t("refund.issue")}</h3>
+                {self.balance.view_as(None, t("refund.balance_loading"), t("refund.balance_error"), move |list: Vec<Payment>| {
+                    find(&list).map(|p| self.form(PaymentAction::Refund, p))
+                })}
+                <Show when=move || !self.balance.state.with(|s| matches!(s, Some(Ok(_))))>
+                    <div class="actions">{self.close_button()}</div>
+                </Show>
+            </div>
+        }
+    }
+
+    fn form(self, action: PaymentAction, payment: Payment) -> impl IntoView + use<> {
         let form = self.form;
         let busy = self.busy;
         let confirm = RwSignal::new(false);
         let checked = RwSignal::new(String::new());
         let label = format!("{} ({})", t("order.amount"), payment.currency);
+        let help = match action {
+            PaymentAction::Refund => {
+                t("refund.help").replace("{refundable}", &payment.money(&payment.refundable_amount))
+            }
+            _ => t("payment.capture_help").into(),
+        };
         let doing = Signal::derive(move || self.doing.with(Option::is_some));
         let payment = StoredValue::new(payment);
         view! {
-            <div class="stack divider">
-                <h3>{action.label()}</h3>
+            <>
                 <form
                     class="stack"
                     aria-label=action.label()
@@ -1716,7 +1864,7 @@ impl Billing {
                     }
                 >
                     <Banner message=form.error/>
-                    <p class="eu-label">{t("payment.capture_help")}</p>
+                    <p class="eu-label">{help}</p>
                     <TextField
                         id="payment-amount"
                         label=label
@@ -1725,16 +1873,59 @@ impl Billing {
                         error=error_for(form.errors, "amount")
                     />
                     <div class="actions">
-                        <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.panel.set(None))>
-                            {t("common.close_form")}
-                        </Button>
+                        {self.close_button()}
                         <Button variant=ButtonVariant::Outline submit=true disabled=busy loading=doing>
                             {move || if doing.get() { action.pending() } else { action.label() }}
                         </Button>
                     </div>
                 </form>
                 {move || payment.with_value(|p| self.dialog(action, p, checked.get(), confirm))}
-            </div>
+            </>
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Refund {
+    pub amount: String,
+    pub currency: String,
+    pub status: String,
+    #[serde(default)]
+    pub outcome_unknown: bool,
+    pub created_at: String,
+}
+
+/// The order's refunds, or `None` without calling the API when the caller cannot read them.
+pub async fn refunds(
+    api: &StoreClient,
+    permissions: &Permissions,
+    id: &str,
+) -> Result<Option<Vec<Refund>>, ClientError> {
+    if !permissions.can("read_refunds") {
+        return Ok(None);
+    }
+    api::list(api, &format!("/orders/{}/refunds", encode(id)))
+        .await
+        .map(Some)
+}
+
+pub fn refund_rows(rows: Vec<Refund>, timezone: &str) -> impl IntoView + use<> {
+    let body = rows
+        .into_iter()
+        .map(|refund| {
+            let status = if refund.outcome_unknown {
+                "outcome_unknown".to_owned()
+            } else {
+                refund.status
+            };
+            view! {
+                <tr>
+                    <td><MoneyText amount=refund.amount currency=refund.currency/></td>
+                    <td><Badge status=status/></td>
+                    <td><span class="eu-label">{date(&refund.created_at, timezone)}</span></td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! { <Table columns=vec![t("order.amount"), t("col.status"), t("refund.date")]>{body}</Table> }
 }

@@ -483,5 +483,21 @@
   "error.payment_failed": "The payment provider refused this change. Check the payment's status before trying again.",
   "error.provider_unavailable": "The payment provider is unavailable. Try again in a moment.",
   "error.capture_owed": "This capture is more than the order owes.",
-  "error.payment_changed": "This payment changed since you opened it. Its current status is shown."
+  "error.payment_changed": "This payment changed since you opened it. Its current status is shown.",
+  "refund.title": "Refunds",
+  "refund.empty": "No refunds issued",
+  "refund.empty_body": "Refunds on this order will be listed here.",
+  "refund.loading": "Loading refunds",
+  "refund.error": "Could not load refunds. Retry to view them.",
+  "refund.date": "Date",
+  "refund.issue": "Issue refund",
+  "refund.issuing": "Issuing refund",
+  "refund.help": "Enter the amount to return to the customer. Up to {refundable} can be refunded.",
+  "refund.balance_loading": "Loading refundable payments",
+  "refund.balance_error": "Could not load refundable payments. Retry to issue a refund.",
+  "refund.issue_error": "Could not issue this refund. Check the amount and reload the payment before trying again.",
+  "refund.exceeds": "The refund is more than the remaining balance. Enter a smaller amount.",
+  "refund.confirm": "{amount} will be refunded to {payment method}. This cannot be undone.",
+  "refund.issued": "Refund issued.",
+  "refund.requested": "Refund in progress."
 }
