@@ -1,6 +1,10 @@
 pub mod api;
 pub mod auth;
+pub mod catalog;
+pub mod editor;
 pub mod locale;
+pub mod product_form;
+pub mod products;
 pub mod ui;
 
 use ecom_dashboard_core::{Dashboard, DashboardBuilder, Route};
@@ -10,6 +14,11 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Setup, auth::setup_page)
         .page(Route::Login, auth::login_page)
         .page(Route::StorePicker, auth::store_picker)
+        .page(Route::Products, products::products_page)
+        .page(Route::NewProduct, editor::editor_page)
+        .page(Route::Product, editor::editor_page)
+        .page(Route::Categories, catalog::categories_page)
+        .page(Route::Options, catalog::options_page)
 }
 
 pub fn mount() {

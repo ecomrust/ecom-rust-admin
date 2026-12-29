@@ -10,3 +10,13 @@ pub fn t(key: &'static str) -> &'static str {
     .get(key)
     .map_or(key, String::as_str)
 }
+
+/// "1 item" or "N items".
+pub fn items(count: usize) -> String {
+    let unit = if count == 1 {
+        t("count.item")
+    } else {
+        t("count.items")
+    };
+    format!("{count} {unit}")
+}

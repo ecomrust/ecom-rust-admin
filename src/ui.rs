@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use ecom_dashboard_core::ClientError;
 use ecom_ui::{ErrorState, Skeleton, TableSkeleton};
 use leptos::prelude::*;
+use leptos::reactive::owner::WeakOwner;
 use leptos::task::spawn_local;
 
 use crate::locale::t;
@@ -151,6 +152,55 @@ pub fn Banner(
     }
 }
 
+#[component]
+pub fn Badge(#[prop(into)] status: String) -> impl IntoView {
+    let tone =
+        matches!(status.as_str(), "active" | "placed" | "completed" | "paid").then_some("success");
+    view! { <span class="eu-badge" data-tone=tone>{status}</span> }
+}
+
+#[component]
+pub fn EmptyState(
+    heading: &'static str,
+    body: &'static str,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
+    view! {
+        <div class="eu-empty eu-card">
+            <h2>{heading}</h2>
+            <p class="muted">{body}</p>
+            {children.map(|children| children())}
+        </div>
+    }
+}
+
+#[component]
+pub fn Card(title: &'static str, children: Children) -> impl IntoView {
+    view! {
+        <section class="eu-card" aria-label=title>
+            <h2>{title}</h2>
+            {children()}
+        </section>
+    }
+}
+
+#[component]
+pub fn LinkButton(
+    href: String,
+    label: &'static str,
+    #[prop(optional)] outline: bool,
+) -> impl IntoView {
+    view! {
+        <a
+            class="eu-button"
+            data-variant=if outline { "outline" } else { "default" }
+            href=href
+        >
+            {label}
+        </a>
+    }
+}
+
 /// A labelled native select or textarea, which ecom-ui does not provide.
 #[component]
 pub fn Field(
@@ -176,5 +226,106 @@ pub fn Field(
                     })
             }}
         </div>
+    }
+}
+
+/// Formats an RFC 3339 timestamp in the store's time zone.
+pub fn date(value: &str, timezone: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use leptos::wasm_bindgen::JsCast;
+        use web_sys::js_sys::{Array, Date, Function, Object, Reflect, global};
+        let format = || {
+            let parsed = Date::new(&value.into());
+            if parsed.get_time().is_nan() {
+                return None;
+            }
+            let options = Object::new();
+            for (key, setting) in [
+                ("timeZone", timezone),
+                ("dateStyle", "medium"),
+                ("timeStyle", "short"),
+            ] {
+                Reflect::set(&options, &key.into(), &setting.into()).ok()?;
+            }
+            let intl = Reflect::get(&global(), &"Intl".into()).ok()?;
+            let constructor: Function = Reflect::get(&intl, &"DateTimeFormat".into())
+                .ok()?
+                .dyn_into()
+                .ok()?;
+            let formatter =
+                Reflect::construct(&constructor, &Array::of2(&"en".into(), &options)).ok()?;
+            let render: Function = Reflect::get(&formatter, &"format".into())
+                .ok()?
+                .dyn_into()
+                .ok()?;
+            render.call1(&formatter, &parsed).ok()?.as_string()
+        };
+        format().unwrap_or_else(|| value.into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = timezone;
+        value.into()
+    }
+}
+
+/// An identifier on one line with a control that copies it.
+#[component]
+pub fn Copyable(value: String, label: &'static str) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let copy = {
+        let value = value.clone();
+        Callback::new(move |_| {
+            #[cfg(target_arch = "wasm32")]
+            let _ = window().navigator().clipboard().write_text(&value);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = &value;
+            copied.set(true);
+        })
+    };
+    view! {
+        <span class="copyable">
+            <span class="identifier" title=value.clone()>
+                {value.clone()}
+            </span>
+            <ecom_ui::Button variant=ecom_ui::ButtonVariant::Outline on_click=copy>
+                {move || if copied.get() { t("common.copied") } else { label }}
+            </ecom_ui::Button>
+        </span>
+    }
+}
+
+/// Page title on the left with actions on the right.
+#[component]
+pub fn Header(title: &'static str, #[prop(optional)] children: Option<Children>) -> impl IntoView {
+    view! {
+        <header class="page-header">
+            <h1>{title}</h1>
+            <div class="actions">{children.map(|children| children())}</div>
+        </header>
+    }
+}
+
+/// Creates signals for rows added from handlers under the scope that holds them,
+/// so hiding the button that added a row does not dispose it.
+#[derive(Clone, Copy)]
+pub struct Rows(StoredValue<Option<WeakOwner>>);
+
+impl Rows {
+    pub fn here() -> Self {
+        Self(StoredValue::new(
+            Owner::current().map(|owner| owner.downgrade()),
+        ))
+    }
+
+    pub fn make<T>(self, make: impl FnOnce() -> T) -> T {
+        match self
+            .0
+            .with_value(|owner| owner.as_ref().and_then(WeakOwner::upgrade))
+        {
+            Some(owner) => owner.with(make),
+            None => make(),
+        }
     }
 }
