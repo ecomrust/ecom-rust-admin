@@ -424,6 +424,14 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
             t("settings.shipping"),
             vec![(Route::Delivery, PAGE, t("delivery.title"))],
         ),
+        (
+            t("settings.developer"),
+            vec![(
+                Route::Webhooks,
+                crate::settings_webhooks::PAGE,
+                t("webhooks.title"),
+            )],
+        ),
     ]
     .into_iter()
     .filter_map(|(group, entries)| {

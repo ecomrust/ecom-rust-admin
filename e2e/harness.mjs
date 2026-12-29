@@ -78,6 +78,8 @@ export async function startKernel(bin, adminDir) {
     ECOM_FILES_ROOT: join(dir, "files"),
     // Stripe traffic never leaves this machine, even without the mock.
     ECOM_PLUGINS__DEV_HTTP_OVERRIDES: `api.stripe.com=${stripe?.origin ?? "http://127.0.0.1:9"}`,
+    // Webhooks go to the test's own receiver on this machine.
+    ECOM_WEBHOOKS__ALLOWED_INTERNAL_HOSTS: "127.0.0.1",
   };
   const cli = (...args) => {
     const run = spawnSync(resolve(bin), args, { cwd: dir, env, encoding: "utf8" });
