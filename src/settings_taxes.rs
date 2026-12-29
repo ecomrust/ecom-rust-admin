@@ -1,6 +1,6 @@
 //! Tax mode, tax categories, and tax rates.
 
-use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient, store_href};
+use ecom_dashboard_core::{ClientError, RouteCtx, StoreClient, store_href};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table, TextField};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -111,17 +111,6 @@ pub async fn categories(api: &StoreClient) -> Result<Vec<TaxCategory>, ClientErr
     }
 }
 
-/// The tax categories a product can use, or `None` without calling the API when the caller cannot read settings.
-pub async fn product_categories(
-    api: &StoreClient,
-    permissions: &Permissions,
-) -> Result<Option<Vec<TaxCategory>>, ClientError> {
-    if !permissions.can("read_settings") {
-        return Ok(None);
-    }
-    categories(api).await.map(Some)
-}
-
 /// The non-default categories as select options; the blank option stands for the default.
 pub fn category_options(rows: &[TaxCategory]) -> Vec<(String, String)> {
     rows.iter()
@@ -230,6 +219,7 @@ pub struct CategoryForm {
     pub default: RwSignal<bool>,
     pub errors: RwSignal<Fields>,
     pub error: RwSignal<Option<String>>,
+    saved: StoredValue<Option<TaxCategory>>,
 }
 
 impl CategoryForm {
@@ -238,6 +228,7 @@ impl CategoryForm {
         if let Some(category) = category {
             form.name.set(category.name.clone());
             form.default.set(category.is_default);
+            form.saved.set_value(Some(category.clone()));
         }
         form
     }
@@ -252,7 +243,16 @@ impl CategoryForm {
         if invalid(self.errors, self.error, found, message) {
             return None;
         }
-        let body = json!({ "name": name, "is_default": self.default.get_untracked() });
+        let default = self.default.get_untracked();
+        let before = self.saved.get_value();
+        let mut body = json!({});
+        // An edit sends only what changed, leaving the other stored values alone.
+        if before.as_ref().is_none_or(|c| c.name != name) {
+            body["name"] = json!(name);
+        }
+        if before.as_ref().is_none_or(|c| c.is_default != default) {
+            body["is_default"] = json!(default);
+        }
         match save_call("/tax_categories", id, body).send(api).await {
             Ok(category) => Some(category),
             Err(err) => {
@@ -274,6 +274,7 @@ pub struct RateForm {
     pub errors: RwSignal<Fields>,
     pub error: RwSignal<Option<String>>,
     default_category: StoredValue<Option<String>>,
+    saved: StoredValue<Option<TaxRate>>,
 }
 
 impl RateForm {
@@ -292,6 +293,7 @@ impl RateForm {
             errors: RwSignal::new(Fields::new()),
             error: RwSignal::new(None),
             default_category: StoredValue::new(default.clone()),
+            saved: StoredValue::new(rate.cloned()),
         };
         if let Some(rate) = rate {
             form.name.set(rate.name.clone());
@@ -338,7 +340,7 @@ impl RateForm {
         let category = optional(&chosen)
             .map(str::to_owned)
             .or_else(|| self.default_category.get_value());
-        let body = json!({
+        let mut body = json!({
             "name": name,
             "rate": rate,
             "tax_category_id": category,
@@ -346,6 +348,20 @@ impl RateForm {
             "state_code": optional(&state),
             "show_rate_in_label": self.show_rate.get_untracked(),
         });
+        if let Some(before) = self.saved.get_value() {
+            let stored = json!({
+                "name": before.name,
+                "rate": before.rate,
+                "tax_category_id": before.tax_category_id,
+                "country_code": before.country_code,
+                "state_code": before.state_code,
+                "show_rate_in_label": before.show_rate_in_label,
+            });
+            // An edit sends only what changed, leaving the other stored values alone.
+            if let Some(fields) = body.as_object_mut() {
+                fields.retain(|key, value| stored[key.as_str()] != *value);
+            }
+        }
         Some(save_call("/tax_rates", id, body))
     }
 

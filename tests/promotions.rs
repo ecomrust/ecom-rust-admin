@@ -134,7 +134,102 @@ fn edits_keep_stored_times_and_other_rules_and_actions() {
             sent["rules"],
             json!([{ "kind": "product", "config": { "match_policy": "any" }, "product_ids": ["x"] }])
         );
+        assert!(sent.get("actions").is_none());
+
+        form.value.set("6".into());
+        let sent = form.call().unwrap().body.unwrap();
+        assert_eq!(
+            sent["actions"][0]["calculator"]["config"]["amount"]["amount"],
+            "6"
+        );
         assert_eq!(sent["actions"][1]["kind"], "free_shipping");
+
+        let mut value = promotion();
+        value["rules"][0]["config"] = json!({ "amount_min": "20.00", "operator_min": "gt",
+            "amount_max": "500.00", "operator_max": "lt" });
+        let form = PromotionForm::new(Some(&parse(value)), context());
+        form.name.set("Renamed".into());
+        let sent = form.call().unwrap().body.unwrap();
+        assert!(sent.get("rules").is_none() && sent.get("actions").is_none());
+        form.minimum.set("25".into());
+        let sent = form.call().unwrap().body.unwrap();
+        assert_eq!(
+            sent["rules"][0]["config"],
+            json!({ "amount_min": "25", "operator_min": "gt", "amount_max": "500.00", "operator_max": "lt" })
+        );
+        form.minimum.set(String::new());
+        let sent = form.call().unwrap().body.unwrap();
+        assert_eq!(
+            sent["rules"][0]["config"],
+            json!({ "amount_min": "0", "operator_min": "gte", "amount_max": "500.00", "operator_max": "lt" })
+        );
+    });
+}
+
+#[test]
+fn hidden_rules_and_actions_are_noted_and_kept_in_place() {
+    run(|_, _| {
+        let plain = parse(promotion());
+        assert!(!plain.has_hidden());
+        assert!(
+            !promotion_details(&plain, &context())
+                .to_html()
+                .contains(t("promotion.hidden"))
+        );
+
+        let mut value = promotion();
+        value["rules"] =
+            json!([{ "id": "r0", "kind": "currency", "config": { "currency": "EUR" } }]);
+        value["actions"] = json!([
+            { "id": "a0", "kind": "free_shipping", "position": 0, "calculator": null },
+            { "id": "a1", "kind": "order_discount", "position": 1,
+              "calculator": { "kind": "flat_percent_item_total", "config": { "percent": "10" } } }
+        ]);
+        let limited = parse(value.clone());
+        assert!(
+            promotion_details(&limited, &context())
+                .to_html()
+                .contains(t("promotion.hidden"))
+        );
+        let form = PromotionForm::new(Some(&limited), context());
+        form.discount.set("flat_rate");
+        form.value.set("5".into());
+        let sent = form.call().unwrap().body.unwrap();
+        assert!(sent.get("rules").is_none());
+        assert_eq!(sent["actions"][0]["kind"], "free_shipping");
+        assert_eq!(
+            sent["actions"][1]["calculator"]["config"]["amount"],
+            json!({ "amount": "5", "currency": "EUR" })
+        );
+
+        value["rules"] = json!([]);
+        value["actions"].as_array_mut().unwrap().pop();
+        let shipping = parse(value);
+        assert!(shipping.has_hidden());
+        let sent = PromotionForm::new(Some(&shipping), context())
+            .call()
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(sent.get("actions").is_none());
+    });
+}
+
+#[test]
+fn partial_dates_and_limits_are_refused() {
+    run(|_, _| {
+        let form = PromotionForm::new(Some(&parse(promotion())), context());
+        form.ends.set(String::new());
+        form.limit.set(String::new());
+        assert_eq!(
+            form.call_with(&["starts_at", "expires_at", "usage_limit"]),
+            None
+        );
+        let errors = form.errors.get_untracked();
+        assert_eq!(errors["starts_at"], t("promotion.date_invalid"));
+        assert_eq!(errors["expires_at"], t("promotion.date_invalid"));
+        assert_eq!(errors["usage_limit"], t("promotion.limit_invalid"));
+        assert!(form.call().is_some());
     });
 }
 

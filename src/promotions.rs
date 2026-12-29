@@ -15,8 +15,8 @@ use crate::product_form::is_price;
 use crate::products::{load_with, tenant};
 use crate::transfers::take_flag;
 use crate::ui::{
-    Badge, Banner, Card, Choices, Copyable, EmptyState, Fields, Header, LinkButton, Pager, date,
-    error_for, field_errors, known_error, spawn_write,
+    Badge, Banner, Card, Choices, Copyable, EmptyState, Field, Fields, Header, LinkButton, Pager,
+    date, error_for, field_errors, known_error, spawn_write,
 };
 
 const AUTOMATIC: &str = "automatic";
@@ -36,6 +36,8 @@ pub struct Promotion {
     pub expires_at: Option<String>,
     pub usage_limit: Option<i32>,
     pub usage_count: i64,
+    #[serde(default)]
+    pub match_policy: String,
     pub can_be_deleted: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -122,6 +124,35 @@ impl Promotion {
             .iter()
             .enumerate()
             .find_map(|(i, a)| Some((i, a.order_discount()?)))
+    }
+
+    fn other_actions(&self) -> bool {
+        self.actions.len() > usize::from(self.discount().is_some())
+    }
+
+    /// Whether the promotion has rules or actions the form does not show.
+    pub fn has_hidden(&self) -> bool {
+        self.other_actions()
+            || self.match_policy == "any"
+            || self.rules.iter().any(|r| {
+                r.kind != "item_total"
+                    || r.config.get("amount_max").is_some()
+                    || r.config["operator_min"] == "gt"
+            })
+    }
+
+    fn discount_input(&self) -> (&'static str, String) {
+        match self.discount() {
+            Some((_, c)) if c.kind == FIXED => (FIXED, text(&c.config["amount"]["amount"])),
+            Some((_, c)) => (PERCENT, text(&c.config["percent"])),
+            None => (PERCENT, String::new()),
+        }
+    }
+
+    fn minimum_input(&self) -> String {
+        self.minimum()
+            .map(|r| text(&r.config["amount_min"]))
+            .unwrap_or_default()
     }
 
     fn rule_currency(&self) -> Option<String> {
@@ -323,6 +354,67 @@ const SHOWN: [&str; 9] = [
     "usage_limit",
 ];
 
+/// Native inputs that report a partial value as blank.
+const PARTIAL: [(&str, &str, &str); 3] = [
+    ("starts_at", "promotion-starts", "promotion.date_invalid"),
+    ("expires_at", "promotion-ends", "promotion.date_invalid"),
+    ("usage_limit", "promotion-limit", "promotion.limit_invalid"),
+];
+
+/// Whether the input `id` holds a value the browser could not read.
+fn bad_input(id: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use web_sys::js_sys::Reflect;
+        let read = || {
+            let input = document().get_element_by_id(id)?;
+            let validity = Reflect::get(&input, &"validity".into()).ok()?;
+            Reflect::get(&validity, &"badInput".into()).ok()?.as_bool()
+        };
+        read().unwrap_or(false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+/// A date or number input that leaves a partial value in place, so submit can still see it.
+#[component]
+fn PartialField(
+    id: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    value: RwSignal<String>,
+    disabled: RwSignal<bool>,
+    error: Signal<Option<String>>,
+) -> impl IntoView {
+    let input = NodeRef::<leptos::html::Input>::new();
+    Effect::new(move |_| {
+        let next = value.get();
+        if let Some(input) = input.get()
+            && input.value() != next
+        {
+            input.set_value(&next);
+        }
+    });
+    view! {
+        <Field id=id label=label error=error>
+            <input
+                class="eu-input"
+                id=id
+                type=kind
+                node_ref=input
+                disabled=move || disabled.get()
+                aria-invalid=move || error.with(Option::is_some).then_some("true")
+                aria-describedby=move || error.with(Option::is_some).then(|| format!("{id}-error"))
+                on:input=move |event| value.set(event_target_value(&event))
+            />
+        </Field>
+    }
+}
+
 impl PromotionForm {
     pub fn new(promotion: Option<&Promotion>, context: Context) -> Self {
         let blank = || RwSignal::new(String::new());
@@ -360,18 +452,10 @@ impl PromotionForm {
             COUPON
         });
         self.code.try_set(p.code.clone().unwrap_or_default());
-        let (discount, value) = match p.discount() {
-            Some((_, c)) if c.kind == FIXED => (FIXED, text(&c.config["amount"]["amount"])),
-            Some((_, c)) => (PERCENT, text(&c.config["percent"])),
-            None => (PERCENT, String::new()),
-        };
+        let (discount, value) = p.discount_input();
         self.discount.try_set(discount);
         self.value.try_set(value);
-        self.minimum.try_set(
-            p.minimum()
-                .map(|r| text(&r.config["amount_min"]))
-                .unwrap_or_default(),
-        );
+        self.minimum.try_set(p.minimum_input());
         self.starts.try_set(to_local(&p.starts_at, &zone));
         self.ends.try_set(
             p.expires_at
@@ -384,18 +468,6 @@ impl PromotionForm {
         self.saved.try_set_value(Some(p.clone()));
     }
 
-    /// Actions the form cannot edit, which a save keeps.
-    fn others(p: Option<&Promotion>) -> Vec<Value> {
-        let Some(p) = p else { return Vec::new() };
-        let own = p.discount().map(|(i, _)| i);
-        p.actions
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != own)
-            .map(|(_, a)| a.input())
-            .collect()
-    }
-
     fn fixed_currency(self) -> String {
         self.saved
             .with_value(|p| {
@@ -405,7 +477,7 @@ impl PromotionForm {
                     .map(|(_, c)| text(&c.config["amount"]["currency"]))
             })
             .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| self.context.with_value(|c| c.default_currency.clone()))
+            .unwrap_or_else(|| self.minimum_currency())
     }
 
     fn minimum_currency(self) -> String {
@@ -415,6 +487,11 @@ impl PromotionForm {
     }
 
     pub fn call(self) -> Option<Call> {
+        self.call_with(&[])
+    }
+
+    /// The write for this form. `partial` names fields whose inputs hold a partial value.
+    pub fn call_with(self, partial: &[&str]) -> Option<Call> {
         self.errors.set(Fields::new());
         self.error.set(None);
         let saved = self.saved.get_value();
@@ -442,43 +519,71 @@ impl PromotionForm {
             refuse("code", "promotion.code_invalid");
         }
 
+        let discount = self.discount.get_untracked();
         let value = read(self.value);
-        let others = Self::others(saved.as_ref());
-        let mut actions = Vec::new();
-        if !(value.is_empty() && !others.is_empty()) {
-            let calculator = if self.discount.get_untracked() == FIXED {
-                if !is_price(&value) || is_zero(&value) {
-                    refuse("actions", "promotion.amount_invalid");
+        let actions_changed = saved
+            .as_ref()
+            .is_none_or(|p| p.discount_input() != (discount, value.clone()));
+        let mut actions: Vec<Value> = saved
+            .iter()
+            .flat_map(|p| &p.actions)
+            .map(Action::input)
+            .collect();
+        if actions_changed {
+            let own = saved.as_ref().and_then(Promotion::discount).map(|(i, _)| i);
+            let others = saved.as_ref().is_some_and(Promotion::other_actions);
+            if value.is_empty() && others {
+                if let Some(i) = own {
+                    actions.remove(i);
                 }
-                json!({ "kind": FIXED, "config": { "amount": api::money(&value, &self.fixed_currency()) } })
             } else {
-                if !is_percent(&value) {
-                    refuse("actions", "promotion.percent_invalid");
+                let calculator = if discount == FIXED {
+                    if !is_price(&value) || is_zero(&value) {
+                        refuse("actions", "promotion.amount_invalid");
+                    }
+                    json!({ "kind": FIXED, "config": { "amount": api::money(&value, &self.fixed_currency()) } })
+                } else {
+                    if !is_percent(&value) {
+                        refuse("actions", "promotion.percent_invalid");
+                    }
+                    json!({ "kind": PERCENT, "config": { "percent": value } })
+                };
+                let action = json!({ "kind": "order_discount", "calculator": calculator });
+                match own {
+                    Some(i) => actions[i] = action,
+                    None => actions.insert(0, action),
                 }
-                json!({ "kind": PERCENT, "config": { "percent": value } })
-            };
-            actions.push(json!({ "kind": "order_discount", "calculator": calculator }));
+            }
         }
-        actions.extend(others);
 
         let minimum = read(self.minimum);
+        let rules_changed = saved.as_ref().is_none_or(|p| p.minimum_input() != minimum);
+        let stored = saved.as_ref().and_then(Promotion::minimum);
         let mut rules: Vec<Value> = saved
             .iter()
             .flat_map(|p| &p.rules)
             .filter(|r| r.kind != "item_total")
             .map(Rule::input)
             .collect();
+        let mut config =
+            stored.map_or_else(|| json!({ "operator_min": "gte" }), |r| r.config.clone());
         if !minimum.is_empty() {
             if !is_price(&minimum) {
                 refuse("rules", "product.price_invalid");
             }
-            let mut config = saved
-                .as_ref()
-                .and_then(Promotion::minimum)
-                .map_or_else(|| json!({}), |r| r.config.clone());
             config["amount_min"] = json!(minimum);
+            rules.push(json!({ "kind": "item_total", "config": config }));
+        } else if config.get("amount_max").is_some() {
+            // Clearing the minimum keeps a maximum the form does not show.
+            config["amount_min"] = json!("0");
             config["operator_min"] = json!("gte");
             rules.push(json!({ "kind": "item_total", "config": config }));
+        }
+
+        for (field, _, key) in PARTIAL {
+            if partial.contains(&field) {
+                refuse(field, key);
+            }
         }
 
         let mut when = |field: &str, input: String, before: Option<&str>| {
@@ -521,7 +626,7 @@ impl PromotionForm {
         if invalid(self.errors, self.error, found, t("promotion.save_error")) {
             return None;
         }
-        let body = json!({
+        let mut body = json!({
             "name": name,
             "description": optional(&description),
             "kind": kind,
@@ -529,9 +634,14 @@ impl PromotionForm {
             "starts_at": starts,
             "expires_at": ends,
             "usage_limit": limit,
-            "rules": rules,
-            "actions": actions,
         });
+        // Omitted lists stay as stored, so an unrelated edit cannot rewrite them.
+        if rules_changed {
+            body["rules"] = json!(rules);
+        }
+        if actions_changed {
+            body["actions"] = json!(actions);
+        }
         Some(match saved {
             Some(p) => Call::new("PATCH", promotion_path(&p.id), Some(body)),
             None => Call::new("POST", "/promotions", Some(body)),
@@ -539,7 +649,12 @@ impl PromotionForm {
     }
 
     pub async fn submit(self, api: &StoreClient) -> Option<Promotion> {
-        let call = self.call()?;
+        let partial: Vec<&str> = PARTIAL
+            .iter()
+            .filter(|(_, id, _)| bad_input(id))
+            .map(|(field, ..)| *field)
+            .collect();
+        let call = self.call_with(&partial)?;
         match call.send::<Promotion>(api).await {
             Ok(promotion) => {
                 self.fill(&promotion);
@@ -566,9 +681,9 @@ impl PromotionForm {
     fn fields(self, busy: RwSignal<bool>) -> impl IntoView + use<> {
         let err = move |key: &'static str| error_for(self.errors, key);
         let creating = self.saved.with_value(Option::is_none);
-        let others = self
+        let hidden = self
             .saved
-            .with_value(|p| !Self::others(p.as_ref()).is_empty());
+            .with_value(|p| p.as_ref().is_some_and(Promotion::has_hidden));
         let fixed = format!("{} ({})", t("promotion.amount"), self.fixed_currency());
         let value_label = move || {
             if self.discount.get() == FIXED {
@@ -610,17 +725,17 @@ impl PromotionForm {
                 choices=vec![(PERCENT, t("promotion.percentage")), (FIXED, t("promotion.fixed"))]
                 disabled=busy
             />
-            {others.then(|| view! { <p class="eu-label">{t("promotion.other_actions")}</p> })}
+            {hidden.then(|| view! { <p class="eu-label">{t("promotion.hidden")}</p> })}
             <div class="pair">
                 <TextField id="promotion-value" label=value_label value=self.value disabled=busy error=err("actions")/>
                 <TextField id="promotion-minimum" label=minimum value=self.minimum disabled=busy error=err("rules")/>
             </div>
             <div class="pair wide">
-                <TextField id="promotion-starts" label=t("promotion.starts_optional") value=self.starts kind="datetime-local" disabled=busy error=err("starts_at")/>
-                <TextField id="promotion-ends" label=t("promotion.ends_optional") value=self.ends kind="datetime-local" disabled=busy error=err("expires_at")/>
+                <PartialField id="promotion-starts" label=t("promotion.starts_optional") kind="datetime-local" value=self.starts disabled=busy error=err("starts_at")/>
+                <PartialField id="promotion-ends" label=t("promotion.ends_optional") kind="datetime-local" value=self.ends disabled=busy error=err("expires_at")/>
             </div>
             <p class="eu-label">{zone}</p>
-            <TextField id="promotion-limit" label=t("promotion.limit_optional") value=self.limit kind="number" disabled=busy error=err("usage_limit")/>
+            <PartialField id="promotion-limit" label=t("promotion.limit_optional") kind="number" value=self.limit disabled=busy error=err("usage_limit")/>
         }
     }
 }
@@ -809,6 +924,10 @@ pub fn promotions_page(ctx: RouteCtx) -> impl IntoView {
 
 /// The read-only values of a promotion.
 pub fn promotion_details(p: &Promotion, context: &Context) -> impl IntoView + use<> {
+    details(p, context, p.has_hidden())
+}
+
+fn details(p: &Promotion, context: &Context, hidden: bool) -> impl IntoView + use<> {
     let row = |label: &'static str, value: AnyView| {
         view! { <div><dt class="eu-label">{label}</dt><dd class="num breakable">{value}</dd></div> }
     };
@@ -845,6 +964,7 @@ pub fn promotion_details(p: &Promotion, context: &Context) -> impl IntoView + us
             {row(t("promotion.starts"), date(&p.starts_at, &context.timezone).into_any())}
             {row(t("promotion.ends"), ends)}
         </dl>
+        {hidden.then(|| view! { <p class="eu-label">{t("promotion.hidden")}</p> })}
     }
 }
 
@@ -879,11 +999,11 @@ pub fn promotion_page(ctx: RouteCtx) -> impl IntoView {
                         </div>
                     </div>
                 });
-                let details = move || current.with(|p| context.with_value(|c| promotion_details(p, c)));
+                let shown = move |note: bool| move || current.with(|p| context.with_value(|c| details(p, c, note && p.has_hidden())));
                 if !Promotion::can_edit(&permissions) {
                     return view! {
                         <header class="page-header top">{heading}</header>
-                        <Card title=t("promotion.record")>{details}</Card>
+                        <Card title=t("promotion.record")>{shown(true)}</Card>
                     }
                     .into_any();
                 }
@@ -964,7 +1084,7 @@ pub fn promotion_page(ctx: RouteCtx) -> impl IntoView {
                             </div>
                             <div class="stack">
                                 <Card title=t("card.status")>
-                                    {details}
+                                    {shown(false)}
                                     <div class="stack divider">
                                         <Banner message=delete_error/>
                                         <Show

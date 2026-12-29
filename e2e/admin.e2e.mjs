@@ -97,6 +97,8 @@ async function loadFails(pattern, path, message = loadError) {
   );
   await page.goto(path);
   await page.see(message);
+  // Other cards on the page may still be loading and move the retry button.
+  await until("page settled", async () => !(await page.exists('[role="status"][aria-busy="true"]')));
   if (message !== loadError) await checkLayouts("load-error");
   await page.intercepting(null);
   await page.click("Retry load");
@@ -587,7 +589,9 @@ async function inventory({ store, base, productPath, order, shopper }) {
 
   step("inventory list");
   await page.goto(`${kernel.origin}${productPath}`);
+  await until("tax options", () => page.exists("#tax-category"));
   await page.click("Manage stock in inventory");
+  await until("inventory", () => page.exists("#search"));
   await page.see("MUG-01");
   await checkLayouts("inventory", { desktop: true, mobile: true });
   await page.fill("#search", "nothing");
@@ -1701,7 +1705,21 @@ async function pricing({ store, base, shopper, variant, method, productPath }) {
   assert.equal(await page.value("#promotion-starts"), "2026-01-01T10:00");
   await page.see("0 / 50");
   await page.fill("#promotion-value", "20");
+  await page.eval(() => document.querySelector("#promotion-ends").focus());
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+  assert.equal(await page.eval(() => document.querySelector("#promotion-ends").validity.badInput), true);
+  await page.click("Save promotion");
+  await invalid("#promotion-ends");
+  assert.equal((await api("GET", `/admin/promotions/${coupon.id}`, staff)).expires_at, coupon.expires_at);
+  await when("#promotion-ends", "2099-01-01T10:00");
   await when("#promotion-ends", "");
+  await page.eval(() => { const n = document.querySelector("#promotion-limit"); n.focus(); n.select(); });
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "e", code: "KeyE", windowsVirtualKeyCode: 69, text: "e" });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "e", code: "KeyE", windowsVirtualKeyCode: 69 });
+  await page.click("Save promotion");
+  await invalid("#promotion-limit");
+  await page.fill("#promotion-limit", "50");
   await page.click("Save promotion");
   await page.see("20%");
   const edited = await api("GET", `/admin/promotions/${coupon.id}`, staff);
@@ -1743,9 +1761,20 @@ async function pricing({ store, base, shopper, variant, method, productPath }) {
   await page.key("Enter");
   await page.see("Autumn sale");
 
+  const gone = await api("POST", "/admin/products", staff, { name: "Retired" });
   const spare = await api("POST", "/admin/promotions", staff, { name: "Spare", kind: "automatic",
+    rules: [{ kind: "product", config: { match_policy: "any" }, product_ids: [gone.id] },
+      { kind: "item_total", config: { amount_min: "20", operator_min: "gt" } }],
     actions: [{ kind: "order_discount", calculator: { kind: "flat_percent_item_total", config: { percent: "1" } } }] });
+  await api("DELETE", `/admin/products/${gone.id}`, staff);
   await page.goto(`${base}/promotions/${spare.id}`);
+  await page.see("This promotion has other conditions or discounts that are not shown here and are kept as they are.");
+  await page.fill("#promotion-name", "Spare two");
+  await page.click("Save promotion");
+  await page.see("Promotion saved.");
+  const kept = await api("GET", `/admin/promotions/${spare.id}`, staff);
+  assert.deepEqual(kept.rules, spare.rules);
+  assert.deepEqual(kept.actions, spare.actions);
   await refuse("DELETE", `/promotions/${spare.id}`, 500, "internal_error");
   await remove("Delete promotion", "This promotion will be removed from open carts and deleted.");
   await page.see("Could not delete this promotion.");

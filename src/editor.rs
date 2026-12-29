@@ -11,7 +11,7 @@ use crate::product_form::{
     picks_text, stock_count,
 };
 use crate::products::{load_with, tenant};
-use crate::settings_taxes::{TaxCategory, product_categories};
+use crate::settings_taxes::{self, TaxCategory};
 use crate::ui::{
     Badge, Banner, Card, Copyable, Field, Fields, Select, error_for, field_errors, write_error,
 };
@@ -192,14 +192,8 @@ impl Editor {
         let stock = permissions.can("read_stock");
         let upload = self.writable && permissions.can("write_media");
         let taxes = permissions.can("read_settings").then(|| {
-            let permissions = permissions.clone();
-            load_with(self.api.get_value(), move |api| {
-                let permissions = permissions.clone();
-                async move {
-                    Ok(product_categories(&api, &permissions)
-                        .await?
-                        .unwrap_or_default())
-                }
+            load_with(self.api.get_value(), |api| async move {
+                settings_taxes::categories(&api).await
             })
         });
         view! {

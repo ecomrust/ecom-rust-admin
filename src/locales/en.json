@@ -584,7 +584,7 @@
   "promotion.amount": "Amount off",
   "promotion.percent_invalid": "Enter a percentage above 0 and at most 100, such as 10.",
   "promotion.amount_invalid": "Enter an amount above zero, such as 5.00.",
-  "promotion.other_actions": "This promotion has other discounts that are kept as they are.",
+  "promotion.hidden": "This promotion has other conditions or discounts that are not shown here and are kept as they are.",
   "promotion.minimum": "Minimum order subtotal",
   "promotion.starts": "Starts",
   "promotion.ends": "Ends",

@@ -1,12 +1,12 @@
 mod common;
 
 use common::{Fake, signed_in};
-use ecom_dashboard_core::{Permissions, StoreClient};
+use ecom_dashboard_core::StoreClient;
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::product_form::ProductForm;
 use ecom_rust_admin::settings_taxes::{
     CategoryForm, Market, ModeForm, RateForm, TaxCategory, TaxRate, category_rows, default_market,
-    fraction, percent, product_categories, rate_rows, tax_error,
+    fraction, percent, rate_rows, tax_error,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -145,9 +145,23 @@ fn categories_and_rates_save_and_list() {
         edit.category.set("c2".into());
         edit.country.set(String::new());
         let body = edit.call(Some("r1")).unwrap().body.unwrap();
-        assert_eq!(body["tax_category_id"], "c2");
-        assert_eq!(body["country_code"], Value::Null);
-        assert_eq!(body["state_code"], Value::Null);
+        assert_eq!(
+            body,
+            json!({ "tax_category_id": "c2", "country_code": null, "state_code": null })
+        );
+
+        let rename = CategoryForm::new(Some(&categories()[1]));
+        rename.name.set("Groceries".into());
+        fake.reply(
+            "PATCH /tax_categories/c2",
+            200,
+            category("c2", "Groceries", false),
+        );
+        assert!(block_on(rename.submit(&api, Some("c2"))).is_some());
+        assert_eq!(
+            fake.bodies("PATCH /tax_categories/c2"),
+            [json!({ "name": "Groceries" })]
+        );
 
         let href = |p: &str| format!("/admin/s1/{p}");
         let html = category_rows(categories(), &href).to_html();
@@ -172,9 +186,6 @@ fn categories_and_rates_save_and_list() {
 #[test]
 fn products_save_a_tax_category_and_show_price_refusals() {
     run(|fake, api| {
-        let reader = Permissions::new(["read_products".to_owned()]);
-        assert_eq!(block_on(product_categories(&api, &reader)), Ok(None));
-        assert!(fake.keys().is_empty());
         fake.reply(
             "GET /tax_categories?limit=100",
             200,
@@ -185,10 +196,9 @@ fn products_save_a_tax_category_and_show_price_refusals() {
             200,
             json!({ "data": [category("c2", "Food", false)], "meta": { "next_cursor": null } }),
         );
-        let settings = Permissions::new(["read_settings".to_owned()]);
         assert_eq!(
-            block_on(product_categories(&api, &settings)),
-            Ok(Some(categories()))
+            block_on(ecom_rust_admin::settings_taxes::categories(&api)),
+            Ok(categories())
         );
 
         let mut product = json!({ "id": "p1", "name": "Mug", "slug": "mug", "description": null,
