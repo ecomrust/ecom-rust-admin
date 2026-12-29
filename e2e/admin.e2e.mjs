@@ -1125,6 +1125,38 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await page.see("This fulfillment changed since you opened it. Its current status is shown.");
   await badge("fulfilled");
 
+  // A fulfillment that changed before its form opened reloads the order with every control held.
+  let stale = true;
+  let opened = false;
+  let openOrder;
+  const orderGate = new Promise((done) => (openOrder = done));
+  let orderHeld = false;
+  await page.rewriting(async (req, body) => {
+    if (stale && req.url.endsWith("/fulfillments")) {
+      stale = false;
+      return { ...body, data: body.data.map((f, i) => (i === 1 ? { ...f, status: "unfulfilled", tracking_number: null, fulfilled_at: null } : f)) };
+    }
+    if (opened && req.method === "GET" && req.url.endsWith(`/orders/${other.id}`)) {
+      orderHeld = true;
+      await orderGate;
+    }
+    return null;
+  });
+  await page.reload();
+  await until("stale fulfillment", () => page.disabled("Fulfill items").then((d) => d === false));
+  opened = true;
+  await page.click("Fulfill items", ".page-header");
+  await until("held order", () => orderHeld);
+  assert.equal(await page.disabled("Edit tracking"), true);
+  openOrder();
+  await page.see("This fulfillment changed since you opened it. Its current status is shown.");
+  await page.rewriting(null);
+  await page.click("Edit tracking", `li[aria-label="${other.number}-F1"]`);
+  await page.fill("#tracking-number", "kept");
+  await page.settled();
+  assert.equal(await page.value("#tracking-number"), "kept");
+  await page.click("Close form", card);
+
   await page.rewriting((req, body) => {
     if (!req.url.endsWith("/fulfillments")) return null;
     const f = { ...body.data[0], status: "unfulfilled", tracking_number: null, fulfilled_at: null };
@@ -1342,8 +1374,24 @@ async function payments({ store, base, orders: [order, other] }) {
   await checkLayouts("void-error");
   await page.viewport(375, 812);
   await page.click("Void payment", card);
+  // A failed order read after a write is retried while the page stays held.
+  let reads = 0;
+  let openRead;
+  const readGate = new Promise((done) => (openRead = done));
+  await page.rewriting(async (req) => {
+    if (req.method === "GET" && req.url.endsWith(`/orders/${other.id}`)) {
+      reads += 1;
+      if (reads === 1) return { unexpected: true };
+      await readGate;
+    }
+    return null;
+  });
   await page.click("Void payment", "dialog[open]");
+  await until("order read retried", () => reads === 2);
+  assert.equal(await page.eval((card) => [...document.querySelectorAll(`${card} button`)].filter((b) => b.getClientRects().length).every((b) => b.disabled), card), true);
+  openRead();
   await page.see("Payment voided.");
+  await page.rewriting(null);
   assert.equal((await payment(other)).status, "void");
   assert.equal(await page.disabled("Void payment"), undefined);
   assert.equal(await page.disabled("Capture payment"), undefined);

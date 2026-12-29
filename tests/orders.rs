@@ -731,31 +731,70 @@ fn refused_payment_writes_always_show_a_message() {
 }
 
 #[test]
-fn refreshing_a_list_keeps_its_rows_until_new_ones_arrive() {
+fn order_reloads_hold_the_page_and_never_overwrite_newer_data() {
     use ecom_dashboard_core::ClientError;
+    use ecom_rust_admin::orders::{reread_order, resync, show_order};
     use ecom_rust_admin::ui::Load;
     Owner::new().with(|| {
+        let (fake, client) = signed_in();
+        let api = client.store("s1");
+        let context = Context {
+            default_currency: "USD".into(),
+            timezone: "UTC".into(),
+        };
+        let detail = Load::<(Context, Order)>::idle();
+        let status = || {
+            detail.state.with_untracked(|s| {
+                s.as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .payment_status
+                    .clone()
+            })
+        };
+        block_on(
+            detail.start(async { Ok((context.clone(), parse(order("o1", "placed", "paid")))) }),
+        );
+
+        let older =
+            detail.start(async { Ok((context.clone(), parse(order("o1", "placed", "paid")))) });
+        detail.state.set(Some(Ok((
+            context.clone(),
+            parse(order("o1", "placed", "paid")),
+        ))));
+        show_order(
+            detail,
+            Ok(parse(order("o1", "placed", "partially_refunded"))),
+        );
+        block_on(older);
+        assert_eq!(status(), "partially_refunded");
+
+        let busy = RwSignal::new(false);
         let list = Load::<&str>::idle();
-        let first = list.refresh_with(async { Ok("pending") });
-        assert_eq!(list.state.get_untracked(), None);
-        block_on(first);
+        list.state.set(Some(Ok("old")));
+        fake.drop_next("GET /orders/o1");
+        fake.reply("GET /orders/o1", 200, order("o1", "placed", "refunded"));
+        let held = fake.hold();
+        let mut pending = Box::pin(resync(&api, "o1", busy, detail, async move {
+            move || list.replace(Ok("new"))
+        }));
+        common::start(pending.as_mut());
+        assert!(busy.get_untracked());
+        assert_eq!(status(), "partially_refunded");
+        assert_eq!(list.state.get_untracked(), Some(Ok("old")));
+        held.set(false);
+        block_on(pending);
+        assert!(!busy.get_untracked());
+        assert_eq!(status(), "refunded");
+        assert_eq!(list.state.get_untracked(), Some(Ok("new")));
 
-        let next = list.refresh_with(async { Ok("completed") });
-        assert_eq!(list.state.get_untracked(), Some(Ok("pending")));
-        block_on(next);
-        assert_eq!(list.state.get_untracked(), Some(Ok("completed")));
-
-        let down = ClientError::Network("down".into());
-        let failure = down.clone();
-        block_on(list.refresh_with(async move { Err(failure) }));
-        assert_eq!(list.state.get_untracked(), Some(Err(down)));
-        let retry = list.refresh_with(async { Ok("void") });
-        assert_eq!(list.state.get_untracked(), None);
-        block_on(retry);
-
-        let late = list.refresh_with(async { Ok("stale") });
-        list.replace(Ok("fresh"));
-        block_on(late);
-        assert_eq!(list.state.get_untracked(), Some(Ok("fresh")));
+        fake.drop_next("GET /orders/o1");
+        fake.drop_next("GET /orders/o1");
+        let failed = block_on(reread_order(&api, "o1"));
+        assert!(matches!(failed, Err(ClientError::Network(_))));
+        show_order(detail, failed);
+        assert!(detail.state.with_untracked(|s| matches!(s, Some(Err(_)))));
     });
 }
