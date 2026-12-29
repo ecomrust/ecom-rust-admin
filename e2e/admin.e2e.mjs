@@ -1,0 +1,470 @@
+// Drives the built admin portal in headless Chrome against a live ecom kernel.
+// Usage: ECOM_BIN=/path/to/ecom node e2e/admin.e2e.mjs
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { crc32, deflateSync } from "node:zlib";
+import { startBrowser, startKernel, until } from "./harness.mjs";
+
+const bin = process.env.ECOM_BIN;
+if (!bin) {
+  console.log("skipped: set ECOM_BIN to an ecom kernel binary to run the browser test");
+  process.exit(0);
+}
+const dist = fileURLToPath(new URL("../dist", import.meta.url));
+if (!existsSync(join(dist, "index.html"))) {
+  console.error("dist/ is missing; run sh build.sh first");
+  process.exit(1);
+}
+const shots = process.env.E2E_SCREENSHOTS;
+const email = "owner@example.com";
+const password = "correct-horse-battery";
+const loadError = "Could not load this page. Retry, or sign in again if the session expired.";
+const saveError = "Could not save this product. Fix the highlighted fields and save again.";
+
+function png() {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const size = 96;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 2], 8);
+  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(size * 3).map((_, i) => [196, 120, 72][i % 3])]);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(Array(size).fill(row)))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+const step = (name) => console.log(`- ${name}`);
+
+const kernel = await startKernel(bin, dist);
+const browser = await startBrowser().catch(async (err) => {
+  await kernel.close();
+  throw err;
+});
+const page = browser.page;
+const api = async (method, path, headers, body) => {
+  const res = await fetch(`${kernel.origin}/api/v1${path}`, {
+    method,
+    headers: { "content-type": "application/json", "idempotency-key": randomUUID(), ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const out = await res.json().catch(() => null);
+  assert.ok(res.ok, `${method} ${path}: ${res.status} ${JSON.stringify(out?.error)}`);
+  return out;
+};
+
+let failed = false;
+try {
+  await run();
+  assert.deepEqual(page.problems, []);
+  console.log("admin e2e passed");
+} catch (err) {
+  failed = true;
+  console.error(err);
+  if (page.problems.length) console.error(page.problems);
+} finally {
+  await Promise.all([browser.close(), kernel.close()]);
+}
+process.exit(failed ? 1 : 0);
+
+async function checkLayouts(screen, capture = {}) {
+  for (const [name, width, height] of [["desktop", 1280, 900], ["mobile", 375, 812]]) {
+    await page.viewport(width, height);
+    await page.fits();
+    if (capture[name]) await page.shot(shots, `${screen}-${name}`);
+  }
+  await page.viewport(1280, 900);
+}
+
+async function loadFails(pattern, path) {
+  await page.intercepting((req) =>
+    req.method === "GET" && new URL(req.url).pathname.endsWith(pattern)
+      ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+      : null,
+  );
+  await page.goto(path);
+  await page.see(loadError);
+  await page.intercepting(null);
+  await page.click("Retry load");
+  await page.gone(loadError);
+}
+
+async function run() {
+  step("setup");
+  await page.goto(`${kernel.origin}/admin/`);
+  await page.see("Sign in to admin");
+  await page.see("This server still needs first-run setup. Open the setup URL printed at boot.");
+  await page.goto(`${kernel.origin}/admin/setup`);
+  await page.see("This setup link is missing or expired. Run `ecom setup token` and open the new URL.");
+  await page.see("Open the setup URL printed by the server, including the token query.");
+
+  const fillSetup = async () => {
+    await page.fill("First name", "Ada");
+    await page.fill("Last name", "Owner");
+    await page.fill("Email", email);
+    await page.fill("Password", "short");
+    await page.fill("Confirm password", "other");
+    await page.fill("Store name", "Fern Goods");
+    await page.choose("#country_code", "United States");
+  };
+  await page.goto(`${kernel.origin}/admin/setup?token=expired`);
+  await fillSetup();
+  await page.fill("Password", password);
+  await page.fill("Confirm password", password);
+  await page.click("Create store");
+  await page.see("This setup link is missing or expired. Run `ecom setup token` and open the new URL.");
+
+  await loadFails("/auth/setup/countries", kernel.setupUrl);
+  await page.see("Set up this store");
+  await fillSetup();
+  await page.see("Store currency: USD");
+  await checkLayouts("setup");
+  await page.click("Create store");
+  await page.see("Passwords do not match.");
+  await page.fill("Confirm password", "short");
+  await page.click("Create store");
+  await until("password field error", () => page.exists('#password[aria-invalid="true"]'));
+  await page.fill("Password", password);
+  await page.fill("Confirm password", password);
+  await page.click("Create store");
+  await page.see("No products yet");
+  const store = (await page.path()).split("/")[2];
+  const base = `${kernel.origin}/admin/${store}`;
+  await page.see("Create a product with a variant, price, and stock so shoppers can buy it.");
+  await checkLayouts("products-empty");
+  const stored = await page.eval(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+  assert.ok(!stored.includes("eyJ"), "access token leaked into storage");
+
+  // Setup is closed once the owner exists.
+  await page.goto(kernel.setupUrl);
+  await page.see("No products yet");
+
+  step("sign in");
+  await page.click("Sign out");
+  await page.see("Sign in to admin");
+  await checkLayouts("login");
+  await page.goto(`${base}/products/categories`);
+  await page.see("Sign in to admin");
+  assert.match(await page.path(), /\/admin\/login\?next=/);
+  await page.fill("Email", email);
+  await page.fill("Password", "wrong-password");
+  await page.click("Sign in");
+  await page.see("Email or password is incorrect. Try again.");
+  await page.fill("Password", password);
+  await page.key("Enter");
+  await page.see("No categories yet");
+  assert.equal(await page.path(), `/admin/${store}/products/categories`);
+
+  step("categories");
+  await checkLayouts("categories-empty");
+  await page.click("Create category");
+  await until("?new", async () => (await page.path()).endsWith("?new"));
+  await page.fill("Category name", "Kitchen");
+  await page.click("Create category", "form");
+  await page.see("Kitchen");
+  await page.gone("Category name");
+  await page.click("Create category");
+  await page.fill("Category name", "Mugs");
+  await page.choose("#category-parent", "Kitchen");
+  await checkLayouts("category-form");
+  await page.click("Create category", "form");
+  await page.see("Mugs");
+
+  step("option types");
+  await page.click("Options");
+  await page.see("No option types yet");
+  await page.click("Create option type");
+  await page.fill("Option name", "Size");
+  await page.fill("Value 1", "S");
+  await page.click("Add value");
+  await page.fill("Value 2", "M");
+  await checkLayouts("option-form");
+  await page.click("Create option type", "form");
+  await page.see("S, M");
+  await page.click("Edit option type");
+  await page.click("Add value");
+  await page.fill("Value 3", "S");
+  await page.click("Save option type");
+  await page.see("Each value must be different.");
+  await page.click("Close form");
+  await page.click("Edit option type");
+  await page.fill("Value 2", "Medium");
+  await page.click("Add value");
+  await page.fill("Value 3", "L");
+  await page.click("Save option type");
+  await page.see("S, Medium, L");
+
+  step("create product");
+  await checkLayouts("options");
+
+  await page.click("Categories", "nav");
+  await page.see("Mugs");
+  await checkLayouts("categories");
+  await page.click("Products", "nav");
+  await page.click("Create product", "main");
+  await until("editor", () => page.exists("#name"));
+  assert.equal(await page.disabled("Activate product"), true);
+  await page.see("Shoppers see a product only after it is active, published to the shop channel, and at least one live variant has a base price.");
+  await page.click("Save product");
+  await page.see(saveError);
+  await page.see("Enter a product name.");
+  await page.fill("#name", "Stoneware Mug");
+  await page.fill("#description", "Hand-thrown mug.\nDishwasher safe.");
+  await page.fill("#slug", "stoneware-mug");
+  await page.fill("#sku-0", "MUG-01");
+  await page.click("Mugs");
+  await checkLayouts("product-new");
+  await page.click("Save product");
+  await until("editor route", async () => /products\/[0-9a-f-]{36}$/.test(await page.path()));
+  await until("saved editor", async () => (await page.value("#sku-0")) === "MUG-01");
+  const productPath = await page.path();
+
+  step("price and stock");
+  assert.equal(await page.disabled("Activate product"), true);
+  await page.see("Out of stock");
+  await page.fill("#price-0", "abc");
+  await page.click("Save product");
+  await page.see("Enter an amount such as 12.50.");
+  await page.fill("#price-0", "18.00");
+  await page.fill("#stock-0", "12");
+  await page.click("Save product");
+  await page.see("Product saved.");
+  assert.equal(await page.disabled("Activate product"), false);
+
+  step("variants");
+  await page.click("Size", 'section[aria-label="Options and variants"]');
+  await page.click("Generate variants");
+  await until("three variants", () => page.exists("#stock-2"));
+  await page.fill("#sku-1", "MUG-01");
+  await page.click("Save product");
+  await until("sku field error", () => page.exists('#sku-1[aria-invalid="true"]'));
+  await page.fill("#sku-1", "MUG-02");
+  await page.fill("#sku-2", "MUG-03");
+  await page.click("Save product");
+  await page.see("Product saved.");
+  await page.reload();
+  await page.see("Size: Medium");
+  assert.equal(await page.eval(() => document.querySelector('select[id^="option-1-"]').selectedOptions[0].text), "Medium");
+
+  step("media");
+  const image = join(kernel.dir, "mug.png");
+  writeFileSync(image, png());
+  await page.click("Upload image");
+  await page.see("Choose an image to upload.");
+  const text = join(kernel.dir, "notes.png");
+  writeFileSync(text, "not an image");
+  await page.upload("#media-file", text);
+  await page.click("Upload image");
+  await page.see("Choose a PNG, JPEG, GIF or WebP image.");
+  await page.upload("#media-file", image);
+  await page.fill("#media-alt", "Orange glaze");
+  await page.click("Upload image");
+  await page.see("Image added.");
+  await until("image loads", () =>
+    page.eval(() => {
+      const img = document.querySelector(".media img");
+      return img && img.complete && img.naturalWidth > 0 && img.alt === "Orange glaze";
+    }),
+  );
+
+  step("activate");
+  await page.click("Activate product");
+  await page.see("Product status updated.");
+  assert.equal(await page.eval(() => document.querySelector('section[aria-label="Status"] .eu-badge').innerText), "active");
+  await checkLayouts("product-editor", { desktop: true });
+
+  step("product list and search");
+  await page.click("Back to products");
+  await page.see("Stoneware Mug");
+  await page.see("USD 18");
+  await page.fill("#search", "nothing");
+  await page.click("Search products");
+  await page.see("No products match this search");
+  await page.fill("#search", "mug-02");
+  await page.key("Enter");
+  await page.see("Stoneware Mug");
+  await page.fill("#search", "");
+  await page.key("Enter");
+  await page.see("Stoneware Mug");
+  await checkLayouts("products", { mobile: true });
+
+  step("delete product");
+  await page.click("Create product");
+  await page.fill("#name", "Spare cup");
+  await page.fill("#slug", "stoneware-mug");
+  await page.click("Save product");
+  await until("slug conflict", () => page.exists('#slug[aria-invalid="true"]'));
+  await page.fill("#slug", "");
+  await page.click("Save product");
+  await until("spare editor", async () => /products\/[0-9a-f-]{36}$/.test(await page.path()));
+  await page.click("Archive product");
+  await until("archived", () => page.eval(() => document.querySelector('section[aria-label="Status"] .eu-badge')?.innerText === "archived"));
+  await page.click("Delete product");
+  await page.see("This removes the product from the catalog. Existing orders keep their line snapshots.");
+  await page.key("Escape");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await page.click("Delete product");
+  await page.click("Delete product", "dialog[open]");
+  await page.see("USD 18");
+  await page.gone("Spare cup");
+
+  step("catalog load errors");
+  await loadFails("/products", `${base}/products`);
+  await loadFails("/categories", `${base}/products/categories`);
+  await loadFails("/option_types", `${base}/products/options`);
+  await loadFails(productPath.slice(productPath.indexOf("/products")), `${kernel.origin}${productPath}`);
+
+  step("many option combinations");
+  const values = (prefix, n) => Array.from({ length: n }, (_, i) => ({ id: `${prefix}${i}`, name: `${prefix}${i}`, label: `${prefix}${i}` }));
+  await page.rewriting((req, body) => (req.url.endsWith("/option_types")
+    ? { data: [{ id: "wide", label: "Wide", values: values("w", 16) }, { id: "tall", label: "Tall", values: values("t", 16) }] }
+    : null));
+  await page.goto(`${base}/products/new`);
+  await page.click("Wide");
+  await page.click("Tall");
+  await page.click("Generate variants");
+  await page.see("This creates up to 256 variants.");
+  await page.click("Keep current variants", "dialog[open]");
+  assert.equal(await page.exists("#sku-1"), false);
+  await page.rewriting(null);
+
+  step("orders empty");
+  await page.click("Orders", "nav");
+  await page.see("No orders yet");
+  await page.see("Orders appear here after a shopper completes checkout.");
+  await checkLayouts("orders-empty");
+
+  step("order detail");
+  const shopper = { "x-ecom-api-key": kernel.cli("api-keys", "create", "--name", "x", "--kind", "publishable", "--server-side") };
+  const listed = await api("GET", "/store/products", shopper);
+  const mug = listed.data.find((p) => p.name === "Stoneware Mug");
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+  const cartPath = `/store/carts/${cart.id}`;
+  await api("POST", `${cartPath}/items`, guest, { variant_id: mug.default_variant_id, quantity: 2 });
+  const delivery = await api("GET", "/store/delivery_methods", guest);
+  await api("PATCH", cartPath, guest, {
+    email: "shopper@example.com",
+    delivery_method_id: delivery.data[0].id,
+    shipping_address: {
+      first_name: "Grace", last_name: "Buyer", address1: "1 Main", address2: "Unit 4",
+      city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US",
+    },
+  });
+  const methods = await api("GET", `${cartPath}/payment_methods`, guest);
+  await api("POST", `${cartPath}/payments`, guest, { payment_method_id: methods.data[0].id });
+  const ready = await api("GET", cartPath, guest);
+  const done = await api("POST", `${cartPath}/complete`, guest, { expected_total: ready.total });
+  const order = done.order;
+  const orderUrl = `${base}/orders/${order.id}`;
+
+  await page.reload();
+  await page.see(order.number);
+  await page.see("shopper@example.com");
+  await checkLayouts("orders");
+  await page.click(order.number);
+  await page.see("Pay later");
+  await page.see("Stoneware Mug");
+  await page.see("2 items");
+  await page.see("Subtotal");
+  await checkLayouts("order", { desktop: true, mobile: true });
+  await page.click("Copy order number");
+  await page.see("Copied");
+
+  step("payments in flight");
+  const processing = (unknown) => (req, body) => {
+    if (req.url.endsWith("/orders")) return { data: body.data.map((o) => ({ ...o, status: "draft", payment_status: "processing", completed_at: null })) };
+    if (req.url.endsWith(`/orders/${order.id}`)) return { ...body, status: "draft", payment_status: "processing", completed_at: null };
+    if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, status: "processing", outcome_unknown: unknown })) };
+    return null;
+  };
+  await page.rewriting(processing(false));
+  await page.goto(`${base}/orders`);
+  await page.see("In progress");
+  await page.click(order.number);
+  await page.see("Payment is still being confirmed.");
+  assert.equal(await page.disabled("Cancel order"), undefined);
+  await page.rewriting(processing(true));
+  await page.reload();
+  await page.see("Payment outcome is unknown.");
+
+  step("permissions");
+  page.requests.length = 0;
+  await page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions: ["read_orders", "read_products", "read_categories"] } : null));
+  await page.reload();
+  await page.see("Stoneware Mug");
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.endsWith("/payments")), false);
+  assert.equal(await page.disabled("Cancel order"), undefined);
+  await page.goto(`${kernel.origin}${productPath}`);
+  await until("read-only editor", () => page.eval(() => document.querySelector("#name")?.disabled));
+  assert.equal(await page.disabled("Save product"), undefined);
+  await page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions: ["read_orders"] } : null));
+  await page.goto(`${base}/orders`);
+  await page.see(order.number);
+  assert.equal(await page.eval(() => document.querySelector("nav").innerText.trim()), "Orders");
+  await page.rewriting(null);
+
+  step("store picker");
+  await page.eval(() => localStorage.clear());
+  await page.rewriting((req, body) => (req.url.endsWith("/auth/refresh")
+    ? { ...body, stores: [...body.stores, { id: "00000000-0000-7000-8000-000000000000", name: "Outlet" }] }
+    : null));
+  await page.goto(`${kernel.origin}/admin/`);
+  await page.see("Choose a store");
+  await page.see("Outlet");
+  await checkLayouts("stores");
+  await page.click("Fern Goods");
+  await page.see("Stoneware Mug");
+  await page.click("Switch store");
+  await page.see("Choose a store");
+  await page.rewriting(null);
+
+  step("mobile navigation");
+  await page.goto(`${base}/products`);
+  await page.see("Stoneware Mug");
+  await page.viewport(375, 812);
+  await page.click("Open menu");
+  await page.click("Orders", "nav");
+  await page.see(order.number);
+  await page.viewport(1280, 900);
+
+  step("order load errors");
+  await loadFails("/orders", `${base}/orders`);
+  await loadFails(`/orders/${order.id}`, orderUrl);
+  await loadFails("/payments", orderUrl);
+  await page.see("Pay later");
+
+  step("cancel order");
+  await page.click("Cancel order");
+  await page.see("This cancels the order and releases reserved stock. The shopper cannot undo this from the storefront.");
+  await page.click("Keep order", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await page.click("Cancel order");
+  await page.click("Cancel order", "dialog[open]");
+  await page.see("canceled");
+  await until("payment voided", () => page.eval(() => document.querySelector('section[aria-label="Payment"]')?.innerText.includes("void")));
+  assert.equal(await page.disabled("Cancel order"), undefined);
+
+  step("reload restore and sign out");
+  await page.reload();
+  await page.see("canceled");
+  assert.equal(await page.path(), `/admin/${store}/orders/${order.id}`);
+  await page.click("Sign out");
+  await page.see("Sign in to admin");
+  await page.goto(orderUrl);
+  await page.see("Sign in to admin");
+}
