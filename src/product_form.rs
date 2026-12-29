@@ -43,6 +43,7 @@ pub struct ProductForm {
     pub slug: RwSignal<String>,
     pub description: RwSignal<String>,
     pub category_ids: RwSignal<Vec<String>>,
+    pub tax_category: RwSignal<String>,
     pub option_types: StoredValue<Vec<OptionType>>,
     /// Option types this product offers, in the order staff added them.
     pub offered: RwSignal<Vec<String>>,
@@ -85,6 +86,16 @@ pub fn is_price(value: &str) -> bool {
         Some((whole, fraction)) => digits(whole) && digits(fraction),
         None => digits(value.trim()),
     }
+}
+
+/// Field errors of a failed save, with price refusals in plain words.
+fn save_errors(err: &ClientError) -> Fields {
+    let mut fields = field_errors(err);
+    // Product and variant routes report invalid_price as a validation_error on price.
+    if err.code() == "invalid_price" || fields.contains_key("price") {
+        fields.insert("price".into(), t("product.price_refused").into());
+    }
+    fields
 }
 
 /// Units left to sell when some stock on hand is reserved.
@@ -313,6 +324,7 @@ impl ProductForm {
             name: text(|p| p.name.clone()),
             slug: text(|p| p.slug.clone()),
             description: text(|p| p.description.clone().unwrap_or_default()),
+            tax_category: text(|p| p.tax_category_id.clone().unwrap_or_default()),
             category_ids: RwSignal::new(
                 product
                     .as_ref()
@@ -473,19 +485,19 @@ impl ProductForm {
 
     fn create_call(&self, first: &VariantForm) -> Call {
         let price = first.price.get_untracked();
-        Call::new(
-            "POST",
-            "/products",
-            Some(json!({
-                "name": self.name.get_untracked().trim(),
-                "slug": optional(&self.slug.get_untracked()),
-                "description": optional(&self.description.get_untracked()),
-                "category_ids": self.category_ids.get_untracked(),
-                "sku": optional(&first.sku.get_untracked()),
-                "price": optional(&price).map(|price| money(price, &self.currency.get_value())),
-                "stock": stock_count(&first.stock.get_untracked()).unwrap_or(0),
-            })),
-        )
+        let mut body = json!({
+            "name": self.name.get_untracked().trim(),
+            "slug": optional(&self.slug.get_untracked()),
+            "description": optional(&self.description.get_untracked()),
+            "category_ids": self.category_ids.get_untracked(),
+            "sku": optional(&first.sku.get_untracked()),
+            "price": optional(&price).map(|price| money(price, &self.currency.get_value())),
+            "stock": stock_count(&first.stock.get_untracked()).unwrap_or(0),
+        });
+        if let Some(category) = optional(&self.tax_category.get_untracked()) {
+            body["tax_category_id"] = json!(category);
+        }
+        Call::new("POST", "/products", Some(body))
     }
 
     pub fn product_patch(&self, saved: &Product) -> Option<Call> {
@@ -505,6 +517,10 @@ impl ProductForm {
         }
         if categories != saved.category_ids {
             body.insert("category_ids".into(), json!(categories));
+        }
+        let tax = self.tax_category.get_untracked();
+        if optional(&tax) != saved.tax_category_id.as_deref() {
+            body.insert("tax_category_id".into(), json!(optional(&tax)));
         }
         (!body.is_empty()).then(|| {
             Call::new(
@@ -543,7 +559,7 @@ impl ProductForm {
                 (alt != media.saved_alt.get_untracked()).then_some((media, alt))
             })
             .collect();
-        let fields = [self.name, self.slug, self.description];
+        let fields = [self.name, self.slug, self.description, self.tax_category];
         let sent = fields.map(|field| field.get_untracked());
         let categories = self.category_ids.get_untracked();
         let accept = |product: Product| {
@@ -551,6 +567,7 @@ impl ProductForm {
                 product.name.clone(),
                 product.slug.clone(),
                 product.description.clone().unwrap_or_default(),
+                product.tax_category_id.clone().unwrap_or_default(),
             ];
             for ((field, sent), saved) in fields.into_iter().zip(&sent).zip(saved) {
                 settle(field, sent, saved);
@@ -560,7 +577,7 @@ impl ProductForm {
         };
         let bind = |target: RwSignal<Fields>| {
             move |err: ClientError| {
-                target.try_set(field_errors(&err));
+                target.try_set(save_errors(&err));
                 Some(err)
             }
         };
@@ -570,7 +587,7 @@ impl ProductForm {
                 let (first, draft) = rows.first_mut().ok_or(None)?;
                 let created: Product = self.create_call(first).send(api).await.map_err(|err| {
                     let (variant, product): (Fields, Fields) =
-                        field_errors(&err).into_iter().partition(|(field, _)| {
+                        save_errors(&err).into_iter().partition(|(field, _)| {
                             matches!(field.as_str(), "sku" | "price" | "stock")
                         });
                     first.errors.try_set(variant);

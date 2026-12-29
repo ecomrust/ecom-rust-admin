@@ -10,6 +10,7 @@ pub mod products;
 pub mod promotions;
 pub mod settings_delivery;
 pub mod settings_payments;
+pub mod settings_taxes;
 pub mod transfers;
 pub mod ui;
 
@@ -34,6 +35,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Promotion, promotions::promotion_page)
         .page(Route::Settings, settings_delivery::settings_page)
         .page(Route::PaymentMethods, settings_payments::payments_page)
+        .page(Route::Taxes, settings_taxes::taxes_page)
         .page(Route::Delivery, settings_delivery::delivery_page)
         .page(Route::DeliveryMethod, settings_delivery::method_page)
 }

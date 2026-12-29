@@ -668,6 +668,7 @@ pub fn promotion_rows(
 pub fn promotions_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let writable = Promotion::can_edit(&tenant.permissions);
+    let taxes = tenant.permissions.can("read_settings");
     let query = use_query_map();
     let deleted = take_flag("deleted");
     let notice = RwSignal::new(deleted.then(|| t("promotion.deleted").to_owned()));
@@ -758,7 +759,10 @@ pub fn promotions_page(ctx: RouteCtx) -> impl IntoView {
 
     view! {
         <div class="stack page">
-            <Header title=t("promotions.title")>{move || (shown.get() && !creating.get()).then(create)}</Header>
+            <Header title=t("promotions.title")>
+                {taxes.then(|| view! { <LinkButton href=href(crate::settings_taxes::PAGE) label=t("promotions.taxes") outline=true/> })}
+                {move || (shown.get() && !creating.get()).then(create)}
+            </Header>
             <Banner message=notice tone="success"/>
             {form_view}
             <form
