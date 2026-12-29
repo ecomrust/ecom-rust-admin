@@ -270,28 +270,40 @@ pub fn date(value: &str, timezone: &str) -> String {
     }
 }
 
+#[component]
+pub fn CopyButton(value: String, label: &'static str) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let copy = Callback::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let navigator = window().navigator();
+            let clipboard = web_sys::js_sys::Reflect::get(&navigator, &"clipboard".into());
+            // Insecure origins expose no clipboard.
+            if !clipboard.is_ok_and(|c| c.is_object()) {
+                return;
+            }
+            let _ = navigator.clipboard().write_text(&value);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = &value;
+        copied.set(true);
+    });
+    view! {
+        <ecom_ui::Button variant=ecom_ui::ButtonVariant::Outline class="copy" on_click=copy>
+            {move || if copied.get() { t("common.copied") } else { label }}
+        </ecom_ui::Button>
+    }
+}
+
 /// An identifier on one line with a control that copies it.
 #[component]
 pub fn Copyable(value: String, label: &'static str) -> impl IntoView {
-    let copied = RwSignal::new(false);
-    let copy = {
-        let value = value.clone();
-        Callback::new(move |_| {
-            #[cfg(target_arch = "wasm32")]
-            let _ = window().navigator().clipboard().write_text(&value);
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = &value;
-            copied.set(true);
-        })
-    };
     view! {
         <span class="copyable">
             <span class="identifier" title=value.clone()>
                 {value.clone()}
             </span>
-            <ecom_ui::Button variant=ecom_ui::ButtonVariant::Outline on_click=copy>
-                {move || if copied.get() { t("common.copied") } else { label }}
-            </ecom_ui::Button>
+            <CopyButton value=value label=label/>
         </span>
     }
 }

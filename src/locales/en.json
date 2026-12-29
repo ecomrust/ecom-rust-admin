@@ -119,5 +119,7 @@
   "options.generate": "Generate variants",
   "options.combinations": "combinations",
   "options.confirm": "This creates up to {count} variants. Generating this many variants can take a while.",
-  "options.keep": "Keep current variants"
+  "options.keep": "Keep current variants",
+  "media.invalid": "Choose a PNG, JPEG, GIF or WebP image.",
+  "options.duplicate": "Each value must be different."
 }

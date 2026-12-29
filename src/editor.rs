@@ -421,7 +421,7 @@ impl Editor {
                         if err.status() == Some(413) {
                             fields.insert("file".into(), t("media.too_large").into());
                         } else if err.status() == Some(422) && fields.is_empty() {
-                            fields.insert("file".into(), err.to_string());
+                            fields.insert("file".into(), t("media.invalid").into());
                         }
                         errors.try_set(fields);
                         Some(err)

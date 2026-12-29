@@ -302,10 +302,35 @@ impl OptionForm {
         };
         self.errors.set(Fields::new());
         self.error.set(None);
+        let labels: Vec<String> = self
+            .values
+            .get_untracked()
+            .iter()
+            .map(|row| row.label.get_untracked().trim().to_lowercase())
+            .filter(|label| !label.is_empty())
+            .collect();
+        if labels
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            < labels.len()
+        {
+            self.errors.set(Fields::from([(
+                "values".into(),
+                t("options.duplicate").into(),
+            )]));
+            return false;
+        }
         match call.send::<OptionType>(api).await {
             Ok(_) => {
                 self.editing.try_set(None);
                 true
+            }
+            Err(err) if err.code() == "option_value_in_use" => {
+                self.errors
+                    .try_set(Fields::from([("values".into(), err.to_string())]));
+                self.error.try_set(Some(t("common.save_error").into()));
+                false
             }
             Err(err) => {
                 failure(

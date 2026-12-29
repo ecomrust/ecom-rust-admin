@@ -349,12 +349,9 @@ fn categories_and_option_types_map_to_requests() {
             fake.bodies("PATCH /option_types/size")[0],
             json!({ "label": "Size", "option_values": [{ "id": "s", "label": "Small" }, { "id": null, "label": "XL" }] })
         );
-        assert!(
-            options
-                .error
-                .get_untracked()
-                .unwrap()
-                .contains("a live variant uses this option value")
+        assert_eq!(
+            options.errors.get_untracked()["values"],
+            "a live variant uses this option value"
         );
         assert!(options.editing.get_untracked().is_some());
     });
