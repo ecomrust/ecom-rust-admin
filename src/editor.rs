@@ -187,6 +187,7 @@ impl Editor {
             })
         };
         let existing = Memo::new(move |_| form.saved.with(Option::is_some));
+        let stock = permissions.can("read_stock");
         let upload = self.writable && permissions.can("write_media");
         view! {
             <div class="stack page">
@@ -276,6 +277,9 @@ impl Editor {
                                     }}
                                 </div>
                             </For>
+                            {stock.then(|| view! {
+                                <a href=self.href("inventory") class="back">{t("product.manage_stock")}</a>
+                            })}
                         </Card>
                     </div>
                     <div class="stack">

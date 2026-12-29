@@ -473,3 +473,75 @@ legend.small {
 .spread > strong {
   min-inline-size: 0;
 }
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.search.filters {
+  max-inline-size: 960px;
+}
+
+.picks {
+  display: grid;
+  max-block-size: 264px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--eu-border);
+  border-radius: var(--eu-radius);
+}
+
+.picks li + li {
+  border-block-start: 1px solid var(--eu-border);
+}
+
+.pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--eu-space-1) var(--eu-space-3);
+  inline-size: 100%;
+  min-block-size: var(--eu-row-height);
+  padding: var(--eu-space-2) var(--eu-space-3);
+  border: 0;
+  background: var(--eu-card);
+  color: var(--eu-foreground);
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.pick:hover,
+.pick:focus-visible {
+  background: var(--eu-background);
+}
+
+.pick:focus-visible {
+  outline-offset: -4px;
+}
+
+.counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: var(--eu-space-3);
+  margin: 0;
+}
+
+.counters dd {
+  margin: 0;
+  font-size: var(--eu-text-lg);
+  font-weight: var(--eu-weight-semibold);
+}
+
+.eu-card .eu-empty.eu-card {
+  padding: var(--eu-space-3) 0;
+  border: 0;
+}
+
+.eu-card .eu-empty h2 {
+  font-size: var(--eu-text-base);
+}
