@@ -11,6 +11,7 @@ pub mod promotions;
 pub mod settings_delivery;
 pub mod settings_payments;
 pub mod settings_taxes;
+pub mod settings_webhooks;
 pub mod transfers;
 pub mod ui;
 
@@ -38,6 +39,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Taxes, settings_taxes::taxes_page)
         .page(Route::Delivery, settings_delivery::delivery_page)
         .page(Route::DeliveryMethod, settings_delivery::method_page)
+        .page(Route::Webhooks, settings_webhooks::webhooks_page)
 }
 
 pub fn mount() {
