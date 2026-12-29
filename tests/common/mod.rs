@@ -1,0 +1,102 @@
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use ecom_dashboard_core::{API_BASE, AdminClient, ClientError, Request, Response, Transport};
+use futures_executor::block_on;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
+use serde_json::{Value, json};
+
+/// An in-memory Admin API that records every request.
+#[derive(Default)]
+pub struct Fake {
+    replies: RefCell<HashMap<String, VecDeque<Response>>>,
+    pub calls: RefCell<Vec<Request>>,
+}
+
+impl Transport for Fake {
+    fn send(&self, request: Request) -> LocalBoxFuture<'static, Result<Response, ClientError>> {
+        let key = format!(
+            "{} {}",
+            request.method,
+            request.url.strip_prefix(API_BASE).unwrap()
+        );
+        self.calls.borrow_mut().push(request);
+        let reply = self
+            .replies
+            .borrow_mut()
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| panic!("unexpected {key}"));
+        async move { Ok(reply) }.boxed_local()
+    }
+}
+
+impl Fake {
+    pub fn reply(&self, key: &str, status: u16, body: Value) {
+        let body = if status == 204 {
+            Vec::new()
+        } else {
+            body.to_string().into_bytes()
+        };
+        self.replies
+            .borrow_mut()
+            .entry(key.into())
+            .or_default()
+            .push_back(Response { status, body });
+    }
+
+    pub fn bodies(&self, key: &str) -> Vec<Value> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| {
+                format!(
+                    "{} {}",
+                    call.method,
+                    call.url.strip_prefix(API_BASE).unwrap()
+                ) == key
+            })
+            .map(|call| serde_json::from_slice(call.body.as_deref().unwrap_or(b"null")).unwrap())
+            .collect()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.calls
+            .borrow()
+            .iter()
+            .map(|call| {
+                format!(
+                    "{} {}",
+                    call.method,
+                    call.url.strip_prefix(API_BASE).unwrap()
+                )
+            })
+            .collect()
+    }
+}
+
+pub fn auth() -> Value {
+    json!({
+        "access_token": "token", "expires_in": 900,
+        "user": { "id": "u1", "email": "a@example.com", "first_name": "A", "last_name": "B" },
+        "stores": [{ "id": "s1", "name": "Shop" }, { "id": "s2", "name": "Outlet" }]
+    })
+}
+
+pub fn client() -> (Rc<Fake>, AdminClient) {
+    let fake = Rc::new(Fake::default());
+    let client = AdminClient::new(fake.clone());
+    (fake, client)
+}
+
+pub fn signed_in() -> (Rc<Fake>, AdminClient) {
+    let (fake, client) = client();
+    fake.reply("POST /auth/login", 200, auth());
+    block_on(client.login("a@example.com", "correct-horse")).unwrap();
+    fake.calls.borrow_mut().clear();
+    (fake, client)
+}

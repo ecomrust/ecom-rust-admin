@@ -1,0 +1,22 @@
+[package]
+name = "ecom-rust-admin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ecom-dashboard-core = { git = "https://github.com/ecomrust/ecom-rust", rev = "9d8b51861af8332d24a040577ad6a0b9a56df852" }
+ecom-ui = { git = "https://github.com/ecomrust/ecom-rust", rev = "9d8b51861af8332d24a040577ad6a0b9a56df852" }
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[dev-dependencies]
+futures-executor = "=0.3.34"
+futures-util = "=0.3.34"
+# Lets tests render a form to HTML on the host.
+leptos = { version = "=0.8.23", default-features = false, features = ["ssr"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
