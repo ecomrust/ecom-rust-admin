@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -40,7 +40,29 @@ async function stop(child) {
   clearTimeout(timer);
 }
 
+// Starts the local Stripe mock that sits beside the kernel binary, when there is one.
+async function startStripeMock(bin) {
+  const mockBin = process.env.STRIPE_MOCK_BIN || join(dirname(resolve(bin)), "stripe-mock");
+  if (!existsSync(mockBin)) return null;
+  const child = spawn(resolve(mockBin), [], {
+    env: { ...process.env, STRIPE_MOCK_ADDR: "127.0.0.1:0", STRIPE_MOCK_SECRET_KEY: "", STRIPE_MOCK_WEBHOOK_SECRET: "", STRIPE_MOCK_WEBHOOK_URL: "" },
+  });
+  let log = "";
+  child.stdout.on("data", (chunk) => (log += chunk));
+  try {
+    const origin = await until("Stripe mock", () => {
+      if (child.exitCode !== null) throw new Error(`stripe-mock exited: ${log}`);
+      return log.match(/listening on (\S+)/)?.[1];
+    });
+    return { origin, close: () => stop(child) };
+  } catch (err) {
+    await stop(child);
+    throw err;
+  }
+}
+
 export async function startKernel(bin, adminDir) {
+  const stripe = await startStripeMock(bin);
   const dir = mkdtempSync(join(tmpdir(), "ecom-admin-e2e-"));
   const port = await freePort();
   const url = `sqlite://${dir}/ecom.sqlite?mode=rwc`;
@@ -54,19 +76,27 @@ export async function startKernel(bin, adminDir) {
     ECOM_SERVER__PUBLIC_URL: origin,
     ECOM_PORTALS__ADMIN_DIR: resolve(adminDir),
     ECOM_FILES_ROOT: join(dir, "files"),
+    // Stripe traffic never leaves this machine, even without the mock.
+    ECOM_PLUGINS__DEV_HTTP_OVERRIDES: `api.stripe.com=${stripe?.origin ?? "http://127.0.0.1:9"}`,
   };
   const cli = (...args) => {
     const run = spawnSync(resolve(bin), args, { cwd: dir, env, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`ecom ${args[0]} failed: ${run.stderr}`);
     return run.stdout.trim();
   };
-  cli("migrate");
+  try {
+    cli("migrate");
+  } catch (err) {
+    await stripe?.close();
+    throw err;
+  }
   const server = spawn(resolve(bin), ["server"], { cwd: dir, env });
   let log = "";
   server.stdout.on("data", (chunk) => (log += chunk));
   server.stderr.on("data", (chunk) => (log += chunk));
   const close = async () => {
     await stop(server);
+    await stripe?.close();
     rmSync(dir, { recursive: true, force: true });
   };
   try {
@@ -75,7 +105,7 @@ export async function startKernel(bin, adminDir) {
       return log.match(/Setup URL: (\S+)/)?.[1];
     }, 120000);
     await until("kernel health", async () => (await fetch(`${origin}/health/live`)).ok);
-    return { dir, origin, setupUrl, cli, close };
+    return { dir, origin, setupUrl, cli, close, stripe: stripe?.origin };
   } catch (err) {
     await close();
     throw err;
