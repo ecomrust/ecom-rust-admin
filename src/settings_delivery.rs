@@ -80,13 +80,15 @@ impl Method {
         }
     }
 
-    fn transit(&self) -> String {
+    pub fn transit(&self) -> String {
         match (
             self.estimated_transit_business_days_min,
             self.estimated_transit_business_days_max,
         ) {
             (Some(min), Some(max)) if min != max => format!("{min}–{max}"),
-            (Some(days), _) | (_, Some(days)) => days.to_string(),
+            (Some(days), Some(_)) => days.to_string(),
+            (Some(min), None) => format!("{min}+"),
+            (None, Some(max)) => t("delivery.up_to").replace("{days}", &max.to_string()),
             (None, None) => t("options.none").into(),
         }
     }
@@ -748,6 +750,11 @@ pub fn delivery_page(ctx: RouteCtx) -> impl IntoView {
         notice: RwSignal::new(deleted.then(|| t("delivery.method_deleted").into())),
         writes_zones,
     };
+    Effect::new(move |_| {
+        if panel.with(Option::is_some) {
+            page.notice.set(None);
+        }
+    });
     let href = move |path: &str| page.href(path);
     let closed = move || panel.with(Option::is_none);
     let new_zone = move || {

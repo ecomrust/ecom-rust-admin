@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Fake, signed_in};
-use ecom_dashboard_core::{Permissions, StoreClient};
+use ecom_dashboard_core::{ClientError, Permissions, StoreClient};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::settings_delivery::{
     Method, MethodForm, Zone, ZoneForm, country_codes, method_details, method_rows, methods,
@@ -178,6 +178,9 @@ fn header_actions_wait_for_their_list() {
         assert!(!shown.get_untracked());
         list.state.set(Some(Ok(vec![1])));
         assert!(shown.get_untracked());
+        list.state
+            .set(Some(Err(ClientError::Network("down".into()))));
+        assert!(shown.get_untracked());
 
         let paged = Load::<Page<u8>>::idle();
         let shown = list_action(paged, true, Signal::from(false));
@@ -187,5 +190,25 @@ fn header_actions_wait_for_their_list() {
             meta: Default::default(),
         })));
         assert!(shown.get_untracked());
+        paged
+            .state
+            .set(Some(Err(ClientError::Network("down".into()))));
+        assert!(shown.get_untracked());
     });
+}
+
+#[test]
+fn transit_days_name_a_single_bound() {
+    let mut m = parse(method("shipping"));
+    for (min, max, want) in [
+        (Some(2), Some(4), "2–4"),
+        (Some(3), Some(3), "3"),
+        (Some(3), None, "3+"),
+        (None, Some(3), "Up to 3"),
+        (None, None, "None"),
+    ] {
+        m.estimated_transit_business_days_min = min;
+        m.estimated_transit_business_days_max = max;
+        assert_eq!(m.transit(), want);
+    }
 }

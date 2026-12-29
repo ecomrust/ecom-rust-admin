@@ -860,6 +860,7 @@ async function deliverySettings({ store, base }) {
   const [zone] = await zones();
 
   await page.click("Create delivery zone");
+  await page.gone("Delivery zone saved.");
   await page.fill("#zone-name", "north america");
   await page.fill("#zone-members", "MX");
   await page.click("Create delivery zone", "form");
@@ -1020,6 +1021,10 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await checkLayouts("fulfill-error");
   await page.fill(qty, "1");
   await page.fill("#tracking-number", "1z999");
+  await page.click("Fulfill items", ".page-header");
+  await page.settled();
+  assert.equal(await page.value(qty), "1");
+  assert.equal(await page.value("#tracking-number"), "1z999");
   await page.intercepting((req) => (req.url.endsWith("/fulfill") ? { status: 422, body: { error: { code: "order_not_paid", message: "unpaid" } } } : null));
   await page.click("Fulfill items", form);
   await page.see("This order is not paid yet. Record the payment before fulfilling.");
@@ -1077,6 +1082,11 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await checkLayouts("cancel-refused");
 
   const rest = (await list(other))[1];
+  await page.click("Edit tracking", `li[aria-label="${other.number}-F1"]`);
+  await page.fill("#tracking-number", "later");
+  await page.click("Save tracking");
+  await page.see("Tracking saved.");
+  await page.gone("This order has shipped items, so it can no longer be canceled.");
   await page.click("Fulfill items", ".page-header");
   await until("form", () => page.exists(form));
   await api("POST", `/admin/orders/${other.id}/fulfillments/${rest.id}/fulfill`, staff, { tracking_number: "OTHER" });

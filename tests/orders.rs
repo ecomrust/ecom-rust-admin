@@ -5,9 +5,9 @@ use ecom_dashboard_core::{Permissions, navigation};
 use ecom_rust_admin::api::{Context, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
-    FulfillForm, Fulfillment, Order, Payment, TrackingForm, cancel, cancel_refusal,
-    fulfillment_error, fulfillment_summary, fulfillments, order_rows, orders, payment_list,
-    payment_notice, payments, stale,
+    FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, TrackingForm, cancel,
+    cancel_refusal, fulfillment_error, fulfillment_summary, fulfillments, open_panel, order_rows,
+    orders, payment_list, payment_notice, payments, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -331,4 +331,17 @@ fn fulfillment_refusals_use_their_copy() {
         cancel_refusal(Some(&canceled), &err),
         t("order.cancel_closed")
     );
+}
+
+#[test]
+fn reopening_an_open_fulfillment_form_keeps_it() {
+    Owner::new().with(|| {
+        let panel = RwSignal::new(None);
+        let fulfill = || FulfillmentPanel::Fulfill("f1".into());
+        assert!(open_panel(panel, fulfill()));
+        assert!(!open_panel(panel, fulfill()));
+        assert!(panel.get_untracked() == Some(fulfill()));
+        assert!(open_panel(panel, FulfillmentPanel::Track("f1".into())));
+        assert!(open_panel(panel, fulfill()));
+    });
 }

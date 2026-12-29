@@ -400,6 +400,7 @@
   "delivery.per_item": "Per item",
   "delivery.amount": "Amount",
   "delivery.transit": "Transit days",
+  "delivery.up_to": "Up to {days}",
   "delivery.min_days": "Minimum transit days (optional)",
   "delivery.max_days": "Maximum transit days (optional)",
   "delivery.days_invalid": "Enter a whole number of days from 1 to 365.",

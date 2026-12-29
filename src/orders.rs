@@ -264,6 +264,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             busy,
             doing: RwSignal::new(None),
             panel: RwSignal::new(None),
+            order_error: error,
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
         }
@@ -845,9 +846,18 @@ pub fn fulfillment_summary(
 }
 
 #[derive(Clone, PartialEq)]
-enum Panel {
+pub enum FulfillmentPanel {
     Fulfill(String),
     Track(String),
+}
+
+/// Opens `next` unless it is already open, so reopening keeps what was typed.
+pub fn open_panel(panel: RwSignal<Option<FulfillmentPanel>>, next: FulfillmentPanel) -> bool {
+    if panel.with_untracked(|open| open.as_ref() == Some(&next)) {
+        return false;
+    }
+    panel.set(Some(next));
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -859,23 +869,26 @@ struct Shipping {
     writable: bool,
     busy: RwSignal<bool>,
     doing: RwSignal<Option<String>>,
-    panel: RwSignal<Option<Panel>>,
+    panel: RwSignal<Option<FulfillmentPanel>>,
+    order_error: RwSignal<Option<String>>,
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
 }
 
 impl Shipping {
-    fn open(self, panel: Panel) {
+    fn open(self, panel: FulfillmentPanel) {
         if self.busy.get_untracked() {
             return;
         }
-        self.error.set(None);
-        self.notice.set(None);
-        self.panel.set(Some(panel));
+        if open_panel(self.panel, panel) {
+            self.error.set(None);
+            self.notice.set(None);
+        }
     }
 
     fn fulfilling(self) -> bool {
-        self.panel.with(|p| matches!(p, Some(Panel::Fulfill(_))))
+        self.panel
+            .with(|p| matches!(p, Some(FulfillmentPanel::Fulfill(_))))
     }
 
     /// Sends one fulfillment write and then shows the order and its fulfillments as they now are.
@@ -891,6 +904,7 @@ impl Shipping {
         }
         self.busy.set(true);
         self.doing.set(Some(call.path.clone()));
+        self.order_error.set(None);
         self.error.set(None);
         self.notice.set(None);
         let (api, order) = (self.api.get_value(), self.order.get_value());
@@ -948,7 +962,7 @@ impl Shipping {
                 <Button
                     variant=variant
                     disabled=self.busy
-                    on_click=Callback::new(move |_| self.open(Panel::Fulfill(id.get_value())))
+                    on_click=Callback::new(move |_| self.open(FulfillmentPanel::Fulfill(id.get_value())))
                 >
                     {label}
                 </Button>
@@ -1022,7 +1036,7 @@ impl Shipping {
         let table = Signal::derive(move || {
             !self
                 .panel
-                .with(|p| matches!(p, Some(Panel::Fulfill(id)) if *id == own_id))
+                .with(|p| matches!(p, Some(FulfillmentPanel::Fulfill(id)) if *id == own_id))
         });
         let summary =
             lines.with_value(|l| timezone.with_value(|tz| fulfillment_summary(&f, l, tz, table)));
@@ -1033,10 +1047,10 @@ impl Shipping {
             move || {
                 let f = f.get_value();
                 match self.panel.get() {
-                    Some(Panel::Fulfill(id)) if id == f.id && f.open() => {
+                    Some(FulfillmentPanel::Fulfill(id)) if id == f.id && f.open() => {
                         return self.fulfill_form(f, lines).into_any();
                     }
-                    Some(Panel::Track(id)) if id == f.id => {
+                    Some(FulfillmentPanel::Track(id)) if id == f.id => {
                         return self.tracking_form(f).into_any();
                     }
                     _ => {}
@@ -1080,7 +1094,7 @@ impl Shipping {
                 view! {
                     <div class="actions">
                         {f.tracked().then(|| view! {
-                            <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.open(Panel::Track(id.get_value())))>
+                            <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.open(FulfillmentPanel::Track(id.get_value())))>
                                 {t("fulfillment.edit_tracking")}
                             </Button>
                         })}
