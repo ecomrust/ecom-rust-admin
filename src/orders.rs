@@ -375,25 +375,43 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             } else {
                 None
             };
+            let path = |list: &str| format!("/orders/{}/{list}", encode(&id));
+            let shipped = if shipping.is_some() && (result.is_ok() || refused) {
+                Some(api::list::<Fulfillment>(&api, &path("fulfillments")).await)
+            } else {
+                None
+            };
+            let (paid_now, refunded) = if result.is_ok() {
+                (
+                    match billing {
+                        Some(_) => Some(api::list::<Payment>(&api, &path("payments")).await),
+                        None => None,
+                    },
+                    match returned {
+                        Some(_) => Some(api::list::<Refund>(&api, &path("refunds")).await),
+                        None => None,
+                    },
+                )
+            } else {
+                (None, None)
+            };
             if busy.is_disposed() {
                 return;
             }
             busy.set(false);
-            if let Some(shipping) = shipping
-                && (result.is_ok() || refused)
-            {
+            if let (Some(shipping), Some(shipped)) = (shipping, shipped) {
                 shipping.panel.set(None);
-                shipping.list.reload();
+                shipping.list.replace(shipped);
             }
             match result {
                 Ok(order) => {
                     show_order(detail, order);
-                    if let Some(billing) = billing {
+                    if let (Some(billing), Some(paid_now)) = (billing, paid_now) {
                         billing.panel.set(None);
-                        billing.list.reload();
+                        billing.list.replace(paid_now);
                     }
-                    if let Some(returned) = returned {
-                        returned.reload();
+                    if let (Some(returned), Some(refunded)) = (returned, refunded) {
+                        returned.replace(refunded);
                     }
                 }
                 Err(err) if refused => {
@@ -1022,7 +1040,10 @@ impl Shipping {
                 Err(err) => stale(err),
             };
             let fresh = if refresh {
-                Some(api.get::<Order>(&format!("/orders/{order}")).await)
+                let now = api.get::<Order>(&format!("/orders/{order}")).await;
+                let list =
+                    api::list::<Fulfillment>(&api, &format!("/orders/{order}/fulfillments")).await;
+                Some((now, list))
             } else {
                 None
             };
@@ -1041,12 +1062,12 @@ impl Shipping {
                     _ => self.error.set(Some(fulfillment_error(&err, banner, &[]))),
                 },
             }
-            if let Some(fresh) = fresh {
+            if let Some((fresh, list)) = fresh {
                 self.panel.set(None);
-                self.list.reload();
+                self.list.replace(list);
                 match fresh {
                     Ok(order) => show_order(self.detail, order),
-                    Err(_) => self.detail.reload(),
+                    Err(_) => self.detail.refresh(),
                 }
             }
         });
@@ -1246,7 +1267,7 @@ impl Shipping {
                 self.panel.set(None);
                 self.error.set(Some(t("error.fulfillment_changed").into()));
                 self.list.state.set(Some(Ok(list)));
-                self.detail.reload();
+                self.detail.refresh();
             }
         });
         let busy = self.busy;
@@ -1717,6 +1738,12 @@ impl Billing {
             let result = self.retries.send::<Settled>(&api, call).await;
             let fresh = api.get::<Order>(&format!("/orders/{order}")).await;
             let now = api::list::<Payment>(&api, &format!("/orders/{order}/payments")).await;
+            let refunded = match self.refunds {
+                Some(_) => {
+                    Some(api::list::<Refund>(&api, &format!("/orders/{order}/refunds")).await)
+                }
+                None => None,
+            };
             if self.busy.is_disposed() {
                 return;
             }
@@ -1746,13 +1773,13 @@ impl Billing {
             } else {
                 self.panel.set(None);
             }
-            self.list.state.set(Some(now));
-            if let Some(refunds) = self.refunds {
-                refunds.reload();
+            self.list.replace(now);
+            if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
+                refunds.replace(refunded);
             }
             match fresh {
                 Ok(order) => show_order(self.detail, order),
-                Err(_) => self.detail.reload(),
+                Err(_) => self.detail.refresh(),
             }
         });
     }
@@ -1933,9 +1960,9 @@ impl Billing {
                 self.panel.set(None);
                 self.error.set(Some(t("error.payment_changed").into()));
                 self.list.state.set(Some(Ok(list)));
-                self.detail.reload();
+                self.detail.refresh();
                 if let Some(refunds) = self.refunds {
-                    refunds.reload();
+                    refunds.refresh();
                 }
             } else if self
                 .balance

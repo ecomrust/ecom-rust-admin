@@ -544,7 +544,12 @@ async function run() {
   await page.click("Keep order", "dialog[open]");
   await until("dialog closed", async () => !(await page.exists("dialog[open]")));
   await page.click("Cancel order");
+  const releasePayments = await hold("/payments");
   await page.click("Cancel order", "dialog[open]");
+  await releasePayments.held();
+  assert.ok(await page.eval(() => document.querySelector('section[aria-label="Payment"]').innerText.includes("Pay later")), "payments stay while reloading");
+  assert.equal(await page.exists('section[aria-label="Payment"] [role="status"][aria-busy="true"]'), false);
+  await releasePayments();
   await page.see("canceled");
   await until("payment voided", () => page.eval(() => document.querySelector('section[aria-label="Payment"]')?.innerText.includes("void")));
   assert.equal(await page.disabled("Cancel order"), undefined);
@@ -826,6 +831,27 @@ async function staffHeaders(store) {
 
 function accents() {
   return page.eval(() => [...document.querySelectorAll('main .eu-button[data-variant="default"]')].filter((b) => b.getClientRects().length).length);
+}
+
+// Holds the next GET response for `suffix` until the returned release runs.
+async function hold(suffix) {
+  let open;
+  const gate = new Promise((done) => (open = done));
+  let caught = false;
+  await page.rewriting(async (req) => {
+    if (req.method === "GET" && new URL(req.url).pathname.endsWith(suffix)) {
+      caught = true;
+      await gate;
+    }
+    return null;
+  });
+  const release = async () => {
+    open();
+    await page.settled();
+    await page.rewriting(null);
+  };
+  release.held = () => until(`held ${suffix}`, () => caught);
+  return release;
 }
 
 function as(permissions) {
@@ -1227,7 +1253,11 @@ async function payments({ store, base, orders: [order, other] }) {
   await until("refund reopened again", () => page.exists(refund));
   await page.fill("#payment-amount", "30.00");
   await page.click("Issue refund", refund);
+  const releaseRefunds = await hold("/refunds");
   await page.click("Issue refund", "dialog[open]");
+  await releaseRefunds.held();
+  assert.equal(await page.exists('section[aria-label="Refunds"] [role="status"][aria-busy="true"]'), false, "refunds stay while reloading");
+  await releaseRefunds();
   await page.see("Refund issued.");
   assert.equal((await refunds()).length, 1);
   assert.equal(await page.disabled("Retry refund"), undefined);
@@ -1287,10 +1317,14 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.goto(otherUrl);
   await page.click("Capture payment", card);
   await page.fill("#payment-amount", "5");
+  const release = await hold("/fulfillments");
   await page.click("Mark delivered", 'section[aria-label="Fulfillment"]');
+  await release.held();
+  assert.ok(await page.exists('section[aria-label="Fulfillment"] li'), "fulfillments stay while reloading");
+  assert.equal(await page.exists('section[aria-label="Fulfillment"] [role="status"][aria-busy="true"]'), false);
+  await release();
   await page.see("Fulfillment marked delivered.");
-  // The fulfillment list reloads after this notice and moves the payment card.
-  await until("fulfillments reloaded", () => page.eval(() =>
+  assert.ok(await page.eval(() =>
     [...document.querySelectorAll('section[aria-label="Fulfillment"] li .eu-badge')].some((b) => b.innerText === "delivered")));
   assert.equal(await page.value("#payment-amount"), "5");
   await page.click("Close form", capture);

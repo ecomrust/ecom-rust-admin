@@ -729,3 +729,33 @@ fn refused_payment_writes_always_show_a_message() {
         assert_eq!(card.get_untracked(), None);
     });
 }
+
+#[test]
+fn refreshing_a_list_keeps_its_rows_until_new_ones_arrive() {
+    use ecom_dashboard_core::ClientError;
+    use ecom_rust_admin::ui::Load;
+    Owner::new().with(|| {
+        let list = Load::<&str>::idle();
+        let first = list.refresh_with(async { Ok("pending") });
+        assert_eq!(list.state.get_untracked(), None);
+        block_on(first);
+
+        let next = list.refresh_with(async { Ok("completed") });
+        assert_eq!(list.state.get_untracked(), Some(Ok("pending")));
+        block_on(next);
+        assert_eq!(list.state.get_untracked(), Some(Ok("completed")));
+
+        let down = ClientError::Network("down".into());
+        let failure = down.clone();
+        block_on(list.refresh_with(async move { Err(failure) }));
+        assert_eq!(list.state.get_untracked(), Some(Err(down)));
+        let retry = list.refresh_with(async { Ok("void") });
+        assert_eq!(list.state.get_untracked(), None);
+        block_on(retry);
+
+        let late = list.refresh_with(async { Ok("stale") });
+        list.replace(Ok("fresh"));
+        block_on(late);
+        assert_eq!(list.state.get_untracked(), Some(Ok("fresh")));
+    });
+}

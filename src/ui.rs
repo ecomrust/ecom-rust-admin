@@ -79,6 +79,7 @@ pub struct Load<T: Send + Sync + 'static> {
     pub state: RwSignal<Option<Result<T, ClientError>>>,
     attempt: RwSignal<u32>,
     run: StoredValue<u64>,
+    keep: StoredValue<bool>,
 }
 
 impl<T: Send + Sync + 'static> Clone for Load<T> {
@@ -98,7 +99,9 @@ impl<T: Send + Sync + 'static> Load<T> {
         Effect::new(move |_| {
             load.attempt.track();
             let pending = fetch();
-            spawn_local(load.start(pending));
+            let keep = load.keep.get_value();
+            load.keep.set_value(false);
+            spawn_local(load.begin(pending, keep));
         });
         load
     }
@@ -108,6 +111,7 @@ impl<T: Send + Sync + 'static> Load<T> {
             state: RwSignal::new(None),
             attempt: RwSignal::new(0),
             run: StoredValue::new(0),
+            keep: StoredValue::new(false),
         }
     }
 
@@ -116,9 +120,27 @@ impl<T: Send + Sync + 'static> Load<T> {
         self,
         pending: impl Future<Output = Result<T, ClientError>>,
     ) -> impl Future<Output = ()> {
+        self.begin(pending, false)
+    }
+
+    /// Like [`Load::start`], but keeps a loaded value on screen until the answer arrives.
+    pub fn refresh_with(
+        self,
+        pending: impl Future<Output = Result<T, ClientError>>,
+    ) -> impl Future<Output = ()> {
+        self.begin(pending, true)
+    }
+
+    fn begin(
+        self,
+        pending: impl Future<Output = Result<T, ClientError>>,
+        keep: bool,
+    ) -> impl Future<Output = ()> {
         let run = self.run.get_value() + 1;
         self.run.set_value(run);
-        self.state.set(None);
+        if !(keep && self.state.with_untracked(|s| matches!(s, Some(Ok(_))))) {
+            self.state.set(None);
+        }
         async move {
             let result = pending.await;
             if self.run.try_get_value() == Some(run) {
@@ -127,7 +149,20 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
+    /// Shows a value fetched elsewhere and drops any load still in flight.
+    pub fn replace(&self, value: Result<T, ClientError>) {
+        self.run.try_update_value(|run| *run += 1);
+        self.state.try_set(Some(value));
+    }
+
     pub fn reload(&self) {
+        self.keep.try_set_value(false);
+        self.attempt.try_update(|n| *n += 1);
+    }
+
+    /// Reloads while still showing the current value.
+    pub fn refresh(&self) {
+        self.keep.try_set_value(true);
         self.attempt.try_update(|n| *n += 1);
     }
 
