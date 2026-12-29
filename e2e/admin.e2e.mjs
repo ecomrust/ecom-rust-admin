@@ -746,7 +746,7 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await api("POST", `/admin/stock_transfers/${raced.id}/cancel`, staff, { on_in_transit: "restock" });
   await page.click("Receive transfer");
   await status("canceled");
-  await page.see("This record can no longer be edited. Reload it to see its current status.");
+  await page.see("This transfer has already been closed.");
   assert.equal(await page.exists(receive), false);
 
   const spare = await draft();
