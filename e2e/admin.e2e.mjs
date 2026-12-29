@@ -1480,13 +1480,23 @@ async function paymentMethods({ store, base, shopper, variant, method }) {
     const redirect = session.client_data.redirect_url;
     assert.ok(redirect.startsWith(kernel.stripe), redirect);
     await page.click("Card");
+    await page.viewport(375, 812);
     await remove();
     await page.see(inUse);
+    // The refusal shows where staff are looking, without scrolling.
+    assert.ok(await page.eval((text) => {
+      const banner = [...document.querySelectorAll('[role="alert"]')].find((b) => b.innerText.includes(text));
+      const box = banner.getBoundingClientRect();
+      return window.scrollY > 0 && box.top >= 0 && box.bottom <= window.innerHeight;
+    }, inUse), "delete refusal is on screen");
+    await page.viewport(1280, 900);
     const paid = await fetch(`${redirect}/pay`, { method: "POST", redirect: "manual" });
     assert.equal(paid.status, 303);
     const done = await api("POST", `${hosted.path}/payment_sessions/${session.id}/complete`, hosted.guest, {});
     assert.equal(done.status, "completed");
     await page.click("Close form");
+  } else {
+    console.log("skipped: Stripe payment method steps need stripe-mock beside ECOM_BIN or at STRIPE_MOCK_BIN");
   }
 
   step("payment method permissions and errors");

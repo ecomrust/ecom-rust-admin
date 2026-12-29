@@ -494,6 +494,7 @@ impl Payments {
         let deleting = RwSignal::new(false);
         let saving = Signal::derive(move || busy.get() && !deleting.get());
         let confirm = RwSignal::new(false);
+        let delete_error = RwSignal::new(None::<String>);
         let (label, pending) = if editing {
             (t("payments.save"), t("payments.saving"))
         } else {
@@ -508,12 +509,13 @@ impl Payments {
             let api = self.api.get_value();
             self.run(t("payments.deleted").into(), async move {
                 form.error.set(None);
+                delete_error.set(None);
                 let result = delete(&api, &id).await;
                 deleting.try_set(false);
                 match result {
                     Ok(()) => Some(None),
                     Err(message) => {
-                        form.error.try_set(Some(message));
+                        delete_error.try_set(Some(message));
                         None
                     }
                 }
@@ -528,6 +530,7 @@ impl Payments {
                     event.prevent_default();
                     let api = self.api.get_value();
                     self.run(saved(t("payments.record")), async move {
+                        delete_error.set(None);
                         let method = form.submit(&api).await?;
                         // A new webhook URL is shown right away so its signing secret can follow.
                         Some((!editing && method.webhook_url.is_some()).then_some(Panel::Edit(method.id)))
@@ -543,10 +546,13 @@ impl Payments {
                 </div>
             </form>
             {editing.then(|| view! {
-                <div class="divider">
+                <div class="stack divider">
+                    <Banner message=delete_error/>
+                    <div>
                     <Button variant=ButtonVariant::Destructive disabled=busy loading=deleting on_click=Callback::new(move |_| confirm.set(true))>
                         {t("payments.delete")}
                     </Button>
+                    </div>
                 </div>
                 <ConfirmDialog
                     open=confirm
