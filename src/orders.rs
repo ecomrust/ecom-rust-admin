@@ -1,14 +1,19 @@
 use crate::ui::spawn_write;
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
-use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table, TextField};
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{self, Call, Context};
+use crate::api::{self, Call, Context, encode, optional};
+use crate::inventory::{invalid, saved, variant_label, whole};
 use crate::locale::{items, t};
 use crate::products::{load_with, tenant};
-use crate::ui::{Badge, Banner, Card, CopyButton, Copyable, EmptyState, Header, date, write_error};
+use crate::settings_delivery::type_label;
+use crate::ui::{
+    Badge, Banner, Card, Checkbox, CopyButton, Copyable, EmptyState, Fields, Header, Load, date,
+    error_for, field_errors, known_error, write_error,
+};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Order {
@@ -34,6 +39,8 @@ pub struct Order {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Line {
+    #[serde(default)]
+    pub id: String,
     pub quantity: i32,
     pub price: String,
     pub amount: String,
@@ -68,7 +75,7 @@ impl Order {
             && self.status == "placed"
             && matches!(
                 self.fulfillment_status.as_deref(),
-                None | Some("unfulfilled")
+                None | Some("unfulfilled" | "backorder")
             )
     }
 
@@ -234,40 +241,85 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
     let busy = RwSignal::new(false);
     let confirm = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let api = StoredValue::new(tenant.api.clone());
+    let order_id = StoredValue::new(id.clone());
+    let shipping = tenant.permissions.can("read_fulfillments").then(|| {
+        let permissions = tenant.permissions.clone();
+        let writable = permissions.can("write_fulfillments");
+        let list = load_with(tenant.api.clone(), move |api| {
+            let permissions = permissions.clone();
+            let id = id.clone();
+            async move {
+                Ok(fulfillments(&api, &permissions, &id)
+                    .await?
+                    .unwrap_or_default())
+            }
+        });
+        Shipping {
+            api,
+            order: order_id,
+            detail,
+            list,
+            writable,
+            busy,
+            doing: RwSignal::new(None),
+            panel: RwSignal::new(None),
+            error: RwSignal::new(None),
+            notice: RwSignal::new(None),
+        }
+    });
     let back = tenant.href("orders");
     let permissions = tenant.permissions.clone();
-    let on_cancel = {
-        let api = StoredValue::new(tenant.api.clone());
-        let id = StoredValue::new(id);
-        Callback::new(move |()| {
-            if busy.get_untracked() {
+    let on_cancel = Callback::new(move |()| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        if let Some(shipping) = shipping {
+            shipping.error.set(None);
+            shipping.notice.set(None);
+        }
+        let (api, id) = (api.get_value(), order_id.get_value());
+        spawn_write(async move {
+            let result = cancel(&api, &id).await;
+            let refused = result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.code() == "not_cancellable");
+            let fresh = if refused {
+                api.get::<Order>(&format!("/orders/{id}")).await.ok()
+            } else {
+                None
+            };
+            if busy.is_disposed() {
                 return;
             }
-            busy.set(true);
-            error.set(None);
-            let (api, id) = (api.get_value(), id.get_value());
-            spawn_write(async move {
-                let result = cancel(&api, &id).await;
-                if busy.is_disposed() {
-                    return;
-                }
-                busy.set(false);
-                match result {
-                    Ok(order) => {
-                        detail.state.update(|state| {
-                            if let Some(Ok((_, current))) = state {
-                                *current = order;
-                            }
-                        });
-                        if let Some(paid) = paid {
-                            paid.reload();
-                        }
+            busy.set(false);
+            if let Some(shipping) = shipping
+                && (result.is_ok() || refused)
+            {
+                shipping.panel.set(None);
+                shipping.list.reload();
+            }
+            match result {
+                Ok(order) => {
+                    show_order(detail, order);
+                    if let Some(paid) = paid {
+                        paid.reload();
                     }
-                    Err(err) => error.set(Some(write_error(&err, t("order.cancel_error"), &[]))),
                 }
-            });
-        })
-    };
+                Err(err) if refused => {
+                    let message = cancel_refusal(fresh.as_ref(), &err);
+                    if let Some(order) = fresh {
+                        show_order(detail, order);
+                    }
+                    error.set(Some(message));
+                }
+                Err(err) => error.set(Some(write_error(&err, t("order.cancel_error"), &[]))),
+            }
+        });
+    });
     view! {
         <div class="stack page">
             <a href=back class="back">{t("order.back")}</a>
@@ -300,6 +352,11 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                     </tr>
                 }).collect_view();
                 let count = items(order.total_quantity.max(0) as usize);
+                let placed = order.status == "placed";
+                let shipped = move || shipping.is_some_and(|s| s.list.state.with(|l| {
+                    matches!(l, Some(Ok(list)) if list.iter().any(Fulfillment::shipped))
+                }));
+                let card = shipping.map(|s| s.card(placed, order.items.clone(), context.timezone.clone()));
                 view! {
                     <header class="page-header top">
                         <div class="stack tight">
@@ -317,18 +374,20 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                             <p class="eu-label">{when}</p>
                             {order.email.clone().map(|email| view! { <p class="breakable">{email}</p> })}
                         </div>
-                        {cancelable.then(|| view! {
-                            <div class="actions">
-                                <Button variant=ButtonVariant::Destructive loading=busy on_click=Callback::new(move |_| confirm.set(true))>
+                        <div class="actions">
+                            {(cancelable).then(|| move || (!shipped()).then(|| view! {
+                                <Button variant=ButtonVariant::Destructive disabled=busy on_click=Callback::new(move |_| confirm.set(true))>
                                     {t("order.cancel")}
                                 </Button>
-                            </div>
-                        })}
+                            }))}
+                            {shipping.filter(|s| placed && s.writable).map(|s| s.header_action())}
+                        </div>
                     </header>
                     <Card title=t("order.items")>
                         <p class="eu-label">{count}</p>
                         <Table columns=vec![t("order.item"), t("col.price"), t("order.quantity"), t("order.amount")]>{lines}</Table>
                     </Card>
+                    {card}
                     <div class="pair wide">
                         <Card title=t("order.totals")>
                             <dl class="totals">
@@ -357,6 +416,23 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                 on_confirm=on_cancel
             />
         </div>
+    }
+}
+
+fn show_order(detail: Load<(Context, Order)>, order: Order) {
+    detail.state.update(|state| {
+        if let Some(Ok((_, current))) = state {
+            *current = order;
+        }
+    });
+}
+
+/// Why the kernel refused to cancel an order, judged from its current state.
+pub fn cancel_refusal(now: Option<&Order>, err: &ClientError) -> String {
+    match now {
+        Some(order) if order.status == "placed" => t("order.cancel_shipped").into(),
+        Some(_) => t("order.cancel_closed").into(),
+        None => write_error(err, t("order.cancel_error"), &[]),
     }
 }
 
@@ -389,4 +465,778 @@ pub fn payment_list(list: Vec<Payment>, status: &str, unsettled: Option<&'static
         })
         .collect_view()
         .into_any()
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Fulfillment {
+    pub id: String,
+    pub number: String,
+    pub status: String,
+    pub fulfillment_type: String,
+    pub stock_location_name: Option<String>,
+    pub delivery_method_name: Option<String>,
+    pub tracking_number: Option<String>,
+    pub carrier: Option<String>,
+    pub items: Vec<FulfillmentItem>,
+    pub fulfilled_at: Option<String>,
+    pub delivered_at: Option<String>,
+    pub canceled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FulfillmentItem {
+    pub line_item_id: String,
+    pub name: String,
+    pub quantity: i32,
+    pub status: String,
+}
+
+/// The units of one order line in a fulfillment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Units {
+    pub line_item_id: String,
+    pub name: String,
+    pub quantity: i32,
+    pub backordered: bool,
+}
+
+impl Fulfillment {
+    pub fn open(&self) -> bool {
+        self.status == "unfulfilled"
+    }
+
+    pub fn shipped(&self) -> bool {
+        matches!(self.status.as_str(), "fulfilled" | "delivered")
+    }
+
+    pub fn tracked(&self) -> bool {
+        self.fulfillment_type == "shipping"
+    }
+
+    /// The label of the action that fulfills this block.
+    pub fn action(&self) -> &'static str {
+        match self.fulfillment_type.as_str() {
+            "pickup" => t("fulfillment.ready"),
+            "digital" => t("fulfillment.downloads"),
+            _ => t("fulfillment.fulfill"),
+        }
+    }
+
+    /// One entry per order line, since the kernel takes one quantity per line.
+    pub fn units(&self, lines: &[Line]) -> Vec<Units> {
+        let mut out: Vec<Units> = Vec::new();
+        for item in &self.items {
+            let backordered = item.status == "backordered";
+            if let Some(seen) = out.iter_mut().find(|u| u.line_item_id == item.line_item_id) {
+                seen.quantity = seen.quantity.saturating_add(item.quantity);
+                seen.backordered |= backordered;
+                continue;
+            }
+            let options = lines
+                .iter()
+                .find(|l| l.id == item.line_item_id)
+                .map_or("", |l| l.options_text.as_str());
+            out.push(Units {
+                line_item_id: item.line_item_id.clone(),
+                name: variant_label(&item.name, options),
+                quantity: item.quantity,
+                backordered,
+            });
+        }
+        out
+    }
+}
+
+/// The order's fulfillments, or `None` without calling the API when the caller cannot read them.
+pub async fn fulfillments(
+    api: &StoreClient,
+    permissions: &Permissions,
+    id: &str,
+) -> Result<Option<Vec<Fulfillment>>, ClientError> {
+    if !permissions.can("read_fulfillments") {
+        return Ok(None);
+    }
+    api::list(api, &format!("/orders/{}/fulfillments", encode(id)))
+        .await
+        .map(Some)
+}
+
+pub fn fulfillment_path(order: &str, id: &str, action: &str) -> String {
+    format!(
+        "/orders/{}/fulfillments/{}{action}",
+        encode(order),
+        encode(id)
+    )
+}
+
+pub fn fulfillment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
+    let known = [
+        ("order_not_paid", t("error.order_not_paid")),
+        ("backordered_units", t("error.backordered_units")),
+        ("insufficient_stock", t("error.fulfillment_stock")),
+        ("dispatch_in_progress", t("error.dispatch_in_progress")),
+        ("order_not_placed", t("error.order_not_placed")),
+        ("cannot_fulfill", t("error.fulfillment_changed")),
+        ("not_in_fulfillment", t("error.fulfillment_changed")),
+        ("insufficient_quantity", t("error.fulfillment_changed")),
+        ("not_cancellable", t("error.fulfillment_changed")),
+        ("invalid_transition", t("error.fulfillment_changed")),
+        ("not_editable", t("error.fulfillment_changed")),
+        ("not_found", t("error.fulfillment_changed")),
+    ];
+    known_error(err, &known, banner, shown)
+}
+
+/// Whether a refusal means the fulfillment on screen is out of date.
+pub fn stale(err: &ClientError) -> bool {
+    matches!(
+        err.code(),
+        "order_not_placed"
+            | "cannot_fulfill"
+            | "not_in_fulfillment"
+            | "insufficient_quantity"
+            | "not_cancellable"
+            | "invalid_transition"
+            | "not_editable"
+            | "not_found"
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Tracking {
+    pub number: RwSignal<String>,
+    pub carrier: RwSignal<String>,
+}
+
+impl Tracking {
+    fn new(f: &Fulfillment) -> Self {
+        Self {
+            number: RwSignal::new(f.tracking_number.clone().unwrap_or_default()),
+            carrier: RwSignal::new(f.carrier.clone().unwrap_or_default()),
+        }
+    }
+
+    fn read(self, required: bool, found: &mut Fields) -> (Option<String>, Option<String>) {
+        let number = optional(&self.number.get_untracked()).map(str::to_owned);
+        let carrier = optional(&self.carrier.get_untracked()).map(str::to_owned);
+        if number.is_none() && (required || carrier.is_some()) {
+            found.insert(
+                "tracking_number".into(),
+                t("fulfillment.tracking_required").into(),
+            );
+        }
+        for (field, value) in [("tracking_number", &number), ("carrier", &carrier)] {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.chars().count() > 255 || v.chars().any(char::is_control))
+            {
+                found.insert(field.into(), t("fulfillment.tracking_invalid").into());
+            }
+        }
+        (number, carrier)
+    }
+
+    fn fields(
+        self,
+        errors: RwSignal<Fields>,
+        busy: RwSignal<bool>,
+        required: bool,
+    ) -> impl IntoView {
+        let label = move || {
+            if required || self.carrier.with(|c| optional(c).is_some()) {
+                t("fulfillment.tracking_number")
+            } else {
+                t("fulfillment.tracking_optional")
+            }
+        };
+        view! {
+            <div class="pair">
+                <TextField id="tracking-number" label=label value=self.number disabled=busy error=error_for(errors, "tracking_number")/>
+                <TextField id="carrier" label=t("fulfillment.carrier_optional") value=self.carrier disabled=busy error=error_for(errors, "carrier")/>
+            </div>
+        }
+    }
+}
+
+const TRACKING: [&str; 2] = ["tracking_number", "carrier"];
+
+#[derive(Clone, Copy)]
+pub struct FulfillForm {
+    pub lines: StoredValue<Vec<(Units, RwSignal<String>)>>,
+    pub tracking: Tracking,
+    pub notify: RwSignal<bool>,
+    pub tracked: bool,
+    pub errors: RwSignal<Fields>,
+    pub error: RwSignal<Option<String>>,
+}
+
+impl FulfillForm {
+    pub fn new(f: &Fulfillment, lines: &[Line]) -> Self {
+        let lines = f
+            .units(lines)
+            .into_iter()
+            .map(|u| {
+                let all = RwSignal::new(u.quantity.to_string());
+                (u, all)
+            })
+            .collect();
+        Self {
+            lines: StoredValue::new(lines),
+            tracking: Tracking::new(f),
+            notify: RwSignal::new(true),
+            tracked: f.tracked(),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn call(self, order: &str, id: &str) -> Option<Call> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let mut found = Fields::new();
+        let mut items = Vec::new();
+        let mut total = 0i64;
+        for (units, value) in self.lines.get_value() {
+            match whole(&value.get_untracked()).filter(|n| (0..=units.quantity).contains(n)) {
+                Some(n) => {
+                    total += i64::from(n);
+                    items.push(json!({ "line_item_id": units.line_item_id, "quantity": n }));
+                }
+                None => {
+                    let range = t("fulfillment.quantity_invalid")
+                        .replace("{max}", &units.quantity.to_string());
+                    found.insert(units.line_item_id, range);
+                }
+            }
+        }
+        let (number, carrier) = if self.tracked {
+            self.tracking.read(false, &mut found)
+        } else {
+            (None, None)
+        };
+        if invalid(
+            self.errors,
+            self.error,
+            found,
+            t("fulfillment.fulfill_error"),
+        ) {
+            return None;
+        }
+        if total == 0 {
+            self.error.set(Some(t("fulfillment.nothing").into()));
+            return None;
+        }
+        let body = json!({
+            "items": items,
+            "tracking_number": number,
+            "carrier": carrier,
+            "notify_customer": self.notify.get_untracked(),
+        });
+        Some(Call::new(
+            "POST",
+            fulfillment_path(order, id, "/fulfill"),
+            Some(body),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TrackingForm {
+    pub tracking: Tracking,
+    pub errors: RwSignal<Fields>,
+    pub error: RwSignal<Option<String>>,
+}
+
+impl TrackingForm {
+    pub fn new(f: &Fulfillment) -> Self {
+        Self {
+            tracking: Tracking::new(f),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn call(self, order: &str, id: &str) -> Option<Call> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let mut found = Fields::new();
+        let (number, carrier) = self.tracking.read(true, &mut found);
+        if invalid(
+            self.errors,
+            self.error,
+            found,
+            t("fulfillment.tracking_error"),
+        ) {
+            return None;
+        }
+        let body = json!({ "tracking_number": number, "carrier": carrier });
+        Some(Call::new(
+            "PATCH",
+            fulfillment_path(order, id, ""),
+            Some(body),
+        ))
+    }
+}
+
+/// The read-only contents of a fulfillment block.
+pub fn fulfillment_summary(
+    f: &Fulfillment,
+    lines: &[Line],
+    timezone: &str,
+    table: Signal<bool>,
+) -> impl IntoView + use<> {
+    let mut facts = vec![(t("delivery.type"), type_label(&f.fulfillment_type))];
+    facts.push((
+        t("stock.location"),
+        f.stock_location_name
+            .clone()
+            .unwrap_or_else(|| t("options.none").into()),
+    ));
+    if let Some(method) = &f.delivery_method_name {
+        facts.push((t("delivery.method_record"), method.clone()));
+    }
+    if let Some(carrier) = &f.carrier {
+        facts.push((t("fulfillment.carrier"), carrier.clone()));
+    }
+    for (label, at) in [
+        (t("fulfillment.fulfilled_at"), &f.fulfilled_at),
+        (t("fulfillment.delivered_at"), &f.delivered_at),
+        (t("order.canceled_at"), &f.canceled_at),
+    ] {
+        if let Some(at) = at {
+            facts.push((label, date(at, timezone)));
+        }
+    }
+    let rows = f
+        .units(lines)
+        .into_iter()
+        .map(|u| {
+            view! {
+                <div>
+                    <dt class="line">
+                        <strong>{u.name}</strong>
+                        {u.backordered.then(|| view! { <span class="eu-label">{t("fulfillment.backordered")}</span> })}
+                    </dt>
+                    <dd class="num">{format!("{} {}", t("order.quantity"), u.quantity)}</dd>
+                </div>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="actions start">
+            <strong>{f.number.clone()}</strong>
+            <Badge status=f.status.clone()/>
+        </div>
+        <div class="checks">
+            {facts.into_iter().map(|(label, value)| view! {
+                <div class="line"><span class="eu-label">{label}</span><span class="num">{value}</span></div>
+            }).collect_view()}
+        </div>
+        {f.tracking_number.clone().map(|number| view! {
+            <div class="line">
+                <span class="eu-label">{t("fulfillment.tracking_number")}</span>
+                <Copyable value=number label=t("fulfillment.copy_tracking")/>
+            </div>
+        })}
+        <div class="divider" hidden=move || !table.get()>
+            <dl class="totals" aria-label=t("order.items")>{rows}</dl>
+        </div>
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Panel {
+    Fulfill(String),
+    Track(String),
+}
+
+#[derive(Clone, Copy)]
+struct Shipping {
+    api: StoredValue<StoreClient>,
+    order: StoredValue<String>,
+    detail: Load<(Context, Order)>,
+    list: Load<Vec<Fulfillment>>,
+    writable: bool,
+    busy: RwSignal<bool>,
+    doing: RwSignal<Option<String>>,
+    panel: RwSignal<Option<Panel>>,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+}
+
+impl Shipping {
+    fn open(self, panel: Panel) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.error.set(None);
+        self.notice.set(None);
+        self.panel.set(Some(panel));
+    }
+
+    fn fulfilling(self) -> bool {
+        self.panel.with(|p| matches!(p, Some(Panel::Fulfill(_))))
+    }
+
+    /// Sends one fulfillment write and then shows the order and its fulfillments as they now are.
+    fn send(
+        self,
+        call: Call,
+        done: String,
+        banner: &'static str,
+        form: Option<(RwSignal<Fields>, RwSignal<Option<String>>)>,
+    ) {
+        if self.busy.get_untracked() || !self.writable {
+            return;
+        }
+        self.busy.set(true);
+        self.doing.set(Some(call.path.clone()));
+        self.error.set(None);
+        self.notice.set(None);
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        spawn_write(async move {
+            let result = call.send::<Fulfillment>(&api).await;
+            let refresh = match &result {
+                Ok(_) => true,
+                Err(err) => stale(err),
+            };
+            let fresh = if refresh {
+                Some(api.get::<Order>(&format!("/orders/{order}")).await)
+            } else {
+                None
+            };
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            self.doing.set(None);
+            match result {
+                Ok(_) => self.notice.set(Some(done)),
+                Err(err) => match form {
+                    Some((errors, error)) if !refresh => {
+                        errors.try_set(field_errors(&err));
+                        error.try_set(Some(fulfillment_error(&err, banner, &TRACKING)));
+                    }
+                    _ => self.error.set(Some(fulfillment_error(&err, banner, &[]))),
+                },
+            }
+            if let Some(fresh) = fresh {
+                self.panel.set(None);
+                self.list.reload();
+                match fresh {
+                    Ok(order) => show_order(self.detail, order),
+                    Err(_) => self.detail.reload(),
+                }
+            }
+        });
+    }
+
+    fn act(self, id: &str, action: &str, done: &'static str, banner: &'static str) {
+        let path = fulfillment_path(&self.order.get_value(), id, action);
+        self.send(Call::new("POST", path, None), done.into(), banner, None);
+    }
+
+    fn opener(self, id: String, label: &'static str, accent: bool) -> impl IntoView {
+        let id = StoredValue::new(id);
+        move || {
+            let variant = if accent && !self.fulfilling() {
+                ButtonVariant::Default
+            } else {
+                ButtonVariant::Outline
+            };
+            view! {
+                <Button
+                    variant=variant
+                    disabled=self.busy
+                    on_click=Callback::new(move |_| self.open(Panel::Fulfill(id.get_value())))
+                >
+                    {label}
+                </Button>
+            }
+        }
+    }
+
+    fn header_action(self) -> impl IntoView {
+        move || {
+            let only = self.list.state.with(|l| match l {
+                Some(Ok(list)) => {
+                    let mut open = list.iter().filter(|f| f.open());
+                    match (open.next(), open.next()) {
+                        (Some(f), None) => Some((f.id.clone(), f.action())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            only.map(|(id, label)| self.opener(id, label, true))
+        }
+    }
+
+    fn close_button(self) -> impl IntoView {
+        view! {
+            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>
+                {t("common.close_form")}
+            </Button>
+        }
+    }
+
+    fn card(self, placed: bool, lines: Vec<Line>, timezone: String) -> AnyView {
+        let lines = StoredValue::new(lines);
+        let timezone = StoredValue::new(timezone);
+        view! {
+            <Card title=t("fulfillment.title")>
+                <Banner message=self.error/>
+                <Banner message=self.notice tone="success"/>
+                {self.list.view_as(None, t("fulfillment.loading"), t("fulfillment.error"), move |list: Vec<Fulfillment>| {
+                    if list.is_empty() {
+                        return view! { <EmptyState heading=t("fulfillment.empty") body=t("fulfillment.empty_body")/> }.into_any();
+                    }
+                    let open: Vec<String> = list.iter().filter(|f| f.open()).map(|f| f.id.clone()).collect();
+                    let several = open.len() > 1;
+                    let first = open.into_iter().next();
+                    view! {
+                        <ul class="variant-list">
+                            {list.into_iter().map(|f| {
+                                let own = several && f.open();
+                                let accent = first.as_ref() == Some(&f.id);
+                                self.block(f, placed && self.writable, own.then_some(accent), lines, timezone)
+                            }).collect_view()}
+                        </ul>
+                    }
+                    .into_any()
+                })}
+            </Card>
+        }
+        .into_any()
+    }
+
+    fn block(
+        self,
+        f: Fulfillment,
+        writable: bool,
+        own: Option<bool>,
+        lines: StoredValue<Vec<Line>>,
+        timezone: StoredValue<String>,
+    ) -> impl IntoView {
+        let own_id = f.id.clone();
+        let table = Signal::derive(move || {
+            !self
+                .panel
+                .with(|p| matches!(p, Some(Panel::Fulfill(id)) if *id == own_id))
+        });
+        let summary =
+            lines.with_value(|l| timezone.with_value(|tz| fulfillment_summary(&f, l, tz, table)));
+        let label = f.number.clone();
+        let f = StoredValue::new(f);
+        let confirm = RwSignal::new(false);
+        let actions = writable.then(|| {
+            move || {
+                let f = f.get_value();
+                match self.panel.get() {
+                    Some(Panel::Fulfill(id)) if id == f.id && f.open() => {
+                        return self.fulfill_form(f, lines).into_any();
+                    }
+                    Some(Panel::Track(id)) if id == f.id => {
+                        return self.tracking_form(f).into_any();
+                    }
+                    _ => {}
+                }
+                let id = StoredValue::new(f.id.clone());
+                let busy = self.busy;
+                let doing = move |action: &'static str| {
+                    let path = fulfillment_path(&self.order.get_value(), &id.get_value(), action);
+                    Signal::derive(move || self.doing.with(|d| d.as_ref() == Some(&path)))
+                };
+                if f.open() {
+                    let canceling = doing("/cancel");
+                    return view! {
+                        <div class="actions">
+                            <Button variant=ButtonVariant::Destructive disabled=busy loading=canceling on_click=Callback::new(move |_| confirm.set(true))>
+                                {t("fulfillment.cancel")}
+                            </Button>
+                            {own.map(|accent| self.opener(f.id.clone(), f.action(), accent))}
+                        </div>
+                        <ConfirmDialog
+                            open=confirm
+                            title=t("fulfillment.cancel")
+                            message=t("fulfillment.cancel_confirm")
+                            confirm_label=t("fulfillment.cancel")
+                            dismiss_label=t("fulfillment.keep")
+                            destructive=true
+                            on_confirm=Callback::new(move |()| self.act(&id.get_value(), "/cancel", t("fulfillment.canceled"), t("fulfillment.cancel_error")))
+                        />
+                    }
+                    .into_any();
+                }
+                if f.status != "fulfilled" || f.fulfillment_type == "digital" {
+                    return ().into_any();
+                }
+                let delivering = doing("/mark_delivered");
+                let deliver = if f.tracked() {
+                    t("fulfillment.deliver")
+                } else {
+                    t("fulfillment.picked_up")
+                };
+                view! {
+                    <div class="actions">
+                        {f.tracked().then(|| view! {
+                            <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.open(Panel::Track(id.get_value())))>
+                                {t("fulfillment.edit_tracking")}
+                            </Button>
+                        })}
+                        <Button
+                            variant=ButtonVariant::Outline
+                            disabled=busy
+                            loading=delivering
+                            on_click=Callback::new(move |_| self.act(&id.get_value(), "/mark_delivered", t("fulfillment.delivered"), t("fulfillment.deliver_error")))
+                        >
+                            {deliver}
+                        </Button>
+                    </div>
+                }
+                .into_any()
+            }
+        });
+        view! {
+            <li class="variant" aria-label=label>
+                {summary}
+                {actions}
+            </li>
+        }
+    }
+
+    fn fulfill_form(self, f: Fulfillment, lines: StoredValue<Vec<Line>>) -> impl IntoView {
+        let id = StoredValue::new(f.id.clone());
+        let label = f.action();
+        let order = self.order.get_value();
+        let fresh = load_with(self.api.get_value(), move |api| {
+            let path = format!("/orders/{}/fulfillments", encode(&order));
+            async move { api::list::<Fulfillment>(&api, &path).await }
+        });
+        let find = move |list: &[Fulfillment]| {
+            id.with_value(|id| list.iter().find(|f| f.id == *id && f.open()).cloned())
+        };
+        Effect::new(move |_| {
+            let gone = fresh.state.with(|s| match s {
+                Some(Ok(list)) if find(list).is_none() => Some(list.clone()),
+                _ => None,
+            });
+            if let Some(list) = gone {
+                self.panel.set(None);
+                self.error.set(Some(t("error.fulfillment_changed").into()));
+                self.list.state.set(Some(Ok(list)));
+                self.detail.reload();
+            }
+        });
+        let busy = self.busy;
+        view! {
+            <div class="stack divider">
+                <h3>{label}</h3>
+                {fresh.view_as(None, t("fulfillment.fulfill_loading"), t("fulfillment.error"), move |list: Vec<Fulfillment>| {
+                    let Some(now) = find(&list) else {
+                        return ().into_any();
+                    };
+                    let form = lines.with_value(|l| FulfillForm::new(&now, l));
+                    if let Some(first) = form.lines.with_value(|l| l.first().map(|(u, _)| u.line_item_id.clone())) {
+                        crate::inventory::focus_later(format!("fulfill-{first}"));
+                    }
+                    let rows = form.lines.get_value().into_iter().map(|(u, value)| {
+                        let label = format!("{} {}", t("transfer.quantity_of"), u.name);
+                        let left = format!("{} {}", t("fulfillment.unfulfilled"), u.quantity);
+                        view! {
+                            <div class="variant-field">
+                                <TextField
+                                    id=format!("fulfill-{}", u.line_item_id)
+                                    label=label
+                                    value=value
+                                    kind="number"
+                                    disabled=busy
+                                    error=error_for(form.errors, u.line_item_id)
+                                />
+                                <span class="eu-label num">{left}</span>
+                                {u.backordered.then(|| view! { <span class="eu-label">{t("error.backordered_units")}</span> })}
+                            </div>
+                        }
+                    }).collect_view();
+                    view! {
+                        <form
+                            class="stack"
+                            aria-label=label
+                            novalidate
+                            on:submit=move |event| {
+                                event.prevent_default();
+                                if busy.get_untracked() {
+                                    return;
+                                }
+                                if let Some(call) = form.call(&self.order.get_value(), &id.get_value()) {
+                                    self.send(call, saved(t("fulfillment.title")), t("fulfillment.fulfill_error"), Some((form.errors, form.error)));
+                                }
+                            }
+                        >
+                            <Banner message=form.error/>
+                            <p class="eu-label">{if form.tracked { t("fulfillment.fulfill_help") } else { t("fulfillment.fulfill_help_plain") }}</p>
+                            {rows}
+                            {form.tracked.then(|| form.tracking.fields(form.errors, busy, false))}
+                            <Checkbox legend=t("fulfillment.customer") label=t("fulfillment.notify") value=form.notify disabled=busy/>
+                            <div class="actions">
+                                {self.close_button()}
+                                <Button submit=true loading=busy>
+                                    {move || if busy.get() { t("fulfillment.fulfilling") } else { label }}
+                                </Button>
+                            </div>
+                        </form>
+                    }
+                    .into_any()
+                })}
+                <Show when=move || !fresh.state.with(|s| matches!(s, Some(Ok(_))))>
+                    <div class="actions">{self.close_button()}</div>
+                </Show>
+            </div>
+        }
+    }
+
+    fn tracking_form(self, f: Fulfillment) -> impl IntoView {
+        let form = TrackingForm::new(&f);
+        crate::inventory::focus_later("tracking-number".into());
+        let id = StoredValue::new(f.id);
+        let busy = self.busy;
+        let accent = self
+            .list
+            .state
+            .with_untracked(|l| !matches!(l, Some(Ok(list)) if list.iter().any(Fulfillment::open)));
+        let variant = if accent {
+            ButtonVariant::Default
+        } else {
+            ButtonVariant::Outline
+        };
+        view! {
+            <form
+                class="stack divider"
+                aria-label=t("fulfillment.edit_tracking")
+                novalidate
+                on:submit=move |event| {
+                    event.prevent_default();
+                    if busy.get_untracked() {
+                        return;
+                    }
+                    if let Some(call) = form.call(&self.order.get_value(), &id.get_value()) {
+                        self.send(call, saved(t("fulfillment.tracking")), t("fulfillment.tracking_error"), Some((form.errors, form.error)));
+                    }
+                }
+            >
+                <h3>{t("fulfillment.edit_tracking")}</h3>
+                <Banner message=form.error/>
+                <Show when=move || form.tracking.number.with(String::is_empty)>
+                    <p class="eu-label">{t("fulfillment.tracking_help")}</p>
+                </Show>
+                {form.tracking.fields(form.errors, busy, true)}
+                <div class="actions">
+                    {self.close_button()}
+                    <Button variant=variant submit=true loading=busy>
+                        {move || if busy.get() { t("fulfillment.saving_tracking") } else { t("fulfillment.save_tracking") }}
+                    </Button>
+                </div>
+            </form>
+        }
+    }
 }

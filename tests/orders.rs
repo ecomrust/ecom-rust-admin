@@ -5,7 +5,9 @@ use ecom_dashboard_core::{Permissions, navigation};
 use ecom_rust_admin::api::{Context, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
-    Order, Payment, cancel, order_rows, orders, payment_list, payment_notice, payments,
+    FulfillForm, Fulfillment, Order, Payment, TrackingForm, cancel, cancel_refusal,
+    fulfillment_error, fulfillment_summary, fulfillments, order_rows, orders, payment_list,
+    payment_notice, payments, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -167,4 +169,166 @@ fn navigation_follows_permission_keys() {
     let stock = navigation(&perms(&["read_stock"]));
     assert_eq!(stock[0].key, "inventory");
     assert_eq!(stock[0].children[0].path, "transfers");
+}
+
+fn fulfillment(status: &str, kind: &str) -> Value {
+    json!({ "id": "f1", "number": "R-a-F1", "order_id": "a", "status": status,
+        "fulfillment_type": kind, "stock_location_id": "l", "stock_location_name": "Main",
+        "currency": "USD", "cost": "0", "total": "0", "delivery_method_name": "Standard",
+        "tracking_number": null, "carrier": null,
+        "items": [
+            { "id": "i1", "line_item_id": "l1", "variant_id": "v1", "name": "Shirt", "quantity": 2, "status": "on_hand" },
+            { "id": "i2", "line_item_id": "l1", "variant_id": "v1", "name": "Shirt", "quantity": 1, "status": "backordered" },
+            { "id": "i3", "line_item_id": "l2", "variant_id": "v2", "name": "Mug", "quantity": 1, "status": "on_hand" }
+        ],
+        "deliveries": [], "fulfilled_at": null, "delivered_at": null, "canceled_at": null })
+}
+
+fn shipment(value: Value) -> Fulfillment {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn fulfilling_sends_bounded_quantities_and_tracking() {
+    Owner::new().with(|| {
+        let mut lines = parse(order("a", "placed", "paid")).items;
+        lines[0].options_text = "Size: S".into();
+        let f = shipment(fulfillment("unfulfilled", "shipping"));
+        let units = f.units(&lines);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].name, "Shirt (Size: S)");
+        assert_eq!((units[0].quantity, units[0].backordered), (3, true));
+
+        let form = FulfillForm::new(&f, &lines);
+        let rows = form.lines.get_value();
+        assert_eq!(rows[0].1.get_untracked(), "3");
+        rows[0].1.set("4".into());
+        form.tracking.carrier.set("UPS".into());
+        assert_eq!(form.call("a", "f1"), None);
+        let errors = form.errors.get_untracked();
+        assert_eq!(errors["l1"], "Enter a whole number from 0 to 3.");
+        assert_eq!(errors["tracking_number"], "Enter a tracking number.");
+
+        rows[0].1.set("0".into());
+        rows[1].1.set("0".into());
+        form.tracking.number.set(" 1z9 ".into());
+        assert_eq!(form.call("a", "f1"), None);
+        assert_eq!(form.error.get_untracked().as_deref(), Some(t("fulfillment.nothing")));
+
+        rows[0].1.set("1".into());
+        let call = form.call("a", "f1").unwrap();
+        assert_eq!(call.path, "/orders/a/fulfillments/f1/fulfill");
+        assert_eq!(
+            call.body.unwrap(),
+            json!({ "items": [{ "line_item_id": "l1", "quantity": 1 }, { "line_item_id": "l2", "quantity": 0 }],
+                "tracking_number": "1z9", "carrier": "UPS", "notify_customer": true })
+        );
+
+        let pickup = FulfillForm::new(&shipment(fulfillment("unfulfilled", "pickup")), &[]);
+        pickup.tracking.carrier.set("UPS".into());
+        assert_eq!(pickup.call("a", "f1").unwrap().body.unwrap()["carrier"], Value::Null);
+
+        let edit = TrackingForm::new(&shipment(fulfillment("fulfilled", "shipping")));
+        assert_eq!(edit.call("a", "f1"), None);
+        edit.tracking.number.set("ABC".into());
+        let call = edit.call("a", "f1").unwrap();
+        assert_eq!(call.method, "PATCH");
+        assert_eq!(call.body.unwrap(), json!({ "tracking_number": "ABC", "carrier": null }));
+    });
+}
+
+#[test]
+fn fulfillments_need_read_fulfillments_and_render() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    assert_eq!(
+        block_on(fulfillments(&api, &perms(&["read_orders"]), "a")),
+        Ok(None)
+    );
+    assert!(fake.keys().is_empty());
+    let mut sent = fulfillment("fulfilled", "shipping");
+    sent["tracking_number"] = json!("1Z9");
+    sent["carrier"] = json!("UPS");
+    fake.reply(
+        "GET /orders/a/fulfillments",
+        200,
+        json!({ "data": [sent], "meta": { "has_more": false } }),
+    );
+    let list = block_on(fulfillments(&api, &perms(&["read_fulfillments"]), "a"))
+        .unwrap()
+        .unwrap();
+    assert!(list[0].shipped() && !list[0].open());
+    let html = Owner::new()
+        .with(|| fulfillment_summary(&list[0], &[], "UTC", Signal::from(true)).to_html());
+    for text in [
+        "R-a-F1",
+        "Shipping",
+        "Main",
+        "Standard",
+        "UPS",
+        "1Z9",
+        "fulfilled",
+        "Backordered",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert_eq!(
+        shipment(fulfillment("unfulfilled", "pickup")).action(),
+        "Mark ready for pickup"
+    );
+    assert_eq!(
+        shipment(fulfillment("unfulfilled", "digital")).action(),
+        "Deliver downloads"
+    );
+}
+
+#[test]
+fn fulfillment_refusals_use_their_copy() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let refusal = |status: u16, code: &str| {
+        fake.reply(
+            "POST /orders/a/cancel",
+            status,
+            json!({ "error": { "code": code, "message": "no" } }),
+        );
+        block_on(cancel(&api, "a")).unwrap_err()
+    };
+    for (code, key) in [
+        ("order_not_paid", "error.order_not_paid"),
+        ("backordered_units", "error.backordered_units"),
+        ("insufficient_stock", "error.fulfillment_stock"),
+        ("dispatch_in_progress", "error.dispatch_in_progress"),
+    ] {
+        let err = refusal(422, code);
+        assert_eq!(fulfillment_error(&err, "banner", &[]), t(key));
+        assert!(!stale(&err));
+    }
+    let err = refusal(422, "cannot_fulfill");
+    assert!(stale(&err));
+    assert_eq!(
+        fulfillment_error(&refusal(500, "internal_error"), "banner", &[]),
+        "banner"
+    );
+
+    let writer = perms(&["write_orders"]);
+    let mut placed = parse(order("a", "placed", "paid"));
+    for (status, allowed) in [
+        ("backorder", true),
+        ("partial", false),
+        ("delivered", false),
+    ] {
+        placed.fulfillment_status = Some(status.into());
+        assert_eq!(placed.can_cancel(&writer), allowed, "{status}");
+    }
+    let err = refusal(422, "not_cancellable");
+    assert_eq!(
+        cancel_refusal(Some(&placed), &err),
+        t("order.cancel_shipped")
+    );
+    let canceled = parse(order("a", "canceled", "voided"));
+    assert_eq!(
+        cancel_refusal(Some(&canceled), &err),
+        t("order.cancel_closed")
+    );
 }
