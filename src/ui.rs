@@ -1,0 +1,384 @@
+use std::collections::BTreeMap;
+
+use ecom_dashboard_core::ClientError;
+use ecom_ui::{ErrorState, Skeleton, TableSkeleton};
+use leptos::prelude::*;
+use leptos::reactive::owner::WeakOwner;
+use leptos::task::spawn_local;
+
+use crate::locale::t;
+
+pub type Fields = BTreeMap<String, String>;
+
+/// Inline messages from `error.fields`, whatever the status.
+pub fn field_errors(err: &ClientError) -> Fields {
+    match err {
+        ClientError::Api { fields, .. } => fields
+            .iter()
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(field, messages)| (field.clone(), messages.join(", ")))
+            .collect(),
+        _ => Fields::new(),
+    }
+}
+
+/// The banner text for a failed write, followed by any field errors no input shows.
+pub fn write_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
+    let fields = field_errors(err);
+    if fields.is_empty() {
+        return match err {
+            ClientError::Api {
+                status, message, ..
+            } if *status < 500 && *status != 401 => {
+                format!("{banner} ({message})")
+            }
+            ClientError::Api { status: 401, .. } => t("error.session").into(),
+            _ => t("error.write").into(),
+        };
+    }
+    fields
+        .iter()
+        .filter(|(field, _)| !shown.contains(&field.as_str()))
+        .fold(banner.to_owned(), |out, (field, message)| {
+            format!("{out} {field}: {message}.")
+        })
+}
+
+pub fn error_for(fields: RwSignal<Fields>, key: impl Into<String>) -> Signal<Option<String>> {
+    let key = key.into();
+    Signal::derive(move || fields.with(|fields| fields.get(&key).cloned()))
+}
+
+/// A page-local load. Abandoned pages drop late answers, so nothing crosses stores.
+pub struct Load<T: Send + Sync + 'static> {
+    pub state: RwSignal<Option<Result<T, ClientError>>>,
+    attempt: RwSignal<u32>,
+    run: StoredValue<u64>,
+}
+
+impl<T: Send + Sync + 'static> Clone for Load<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Send + Sync + 'static> Copy for Load<T> {}
+
+impl<T: Send + Sync + 'static> Load<T> {
+    pub fn new<F, Fut>(fetch: F) -> Self
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = Result<T, ClientError>> + 'static,
+    {
+        let load = Self::idle();
+        Effect::new(move |_| {
+            load.attempt.track();
+            let pending = fetch();
+            spawn_local(load.start(pending));
+        });
+        load
+    }
+
+    pub fn idle() -> Self {
+        Self {
+            state: RwSignal::new(None),
+            attempt: RwSignal::new(0),
+            run: StoredValue::new(0),
+        }
+    }
+
+    /// Starts a load now. Only the latest started load may store its answer.
+    pub fn start(
+        self,
+        pending: impl Future<Output = Result<T, ClientError>>,
+    ) -> impl Future<Output = ()> {
+        let run = self.run.get_value() + 1;
+        self.run.set_value(run);
+        self.state.set(None);
+        async move {
+            let result = pending.await;
+            if self.run.try_get_value() == Some(run) {
+                self.state.try_set(Some(result));
+            }
+        }
+    }
+
+    pub fn reload(&self) {
+        self.attempt.try_update(|n| *n += 1);
+    }
+
+    /// Renders `view` once loaded, with the shared skeleton and error states.
+    pub fn view<V: IntoView + 'static>(
+        self,
+        columns: Option<usize>,
+        view: impl Fn(T) -> V + Send + Sync + 'static,
+    ) -> impl IntoView
+    where
+        T: Clone,
+    {
+        move || match self.state.get() {
+            None => match columns {
+                Some(columns) => view! { <TableSkeleton columns=columns/> }.into_any(),
+                None => skeleton(),
+            },
+            Some(Err(_)) => view! {
+                <ErrorState
+                    message=t("error.load")
+                    on_retry=Callback::new(move |()| self.reload())
+                />
+            }
+            .into_any(),
+            Some(Ok(value)) => view(value).into_any(),
+        }
+    }
+}
+
+pub fn skeleton() -> AnyView {
+    let card = || {
+        view! {
+            <div class="eu-card">
+                <Skeleton/>
+                <Skeleton/>
+                <Skeleton/>
+            </div>
+        }
+    };
+    view! {
+        <div class="stack" role="status" aria-busy="true" aria-label=t("common.loading")>
+            {card()}
+            {card()}
+        </div>
+    }
+    .into_any()
+}
+
+#[component]
+pub fn Banner(
+    message: RwSignal<Option<String>>,
+    #[prop(optional)] tone: &'static str,
+) -> impl IntoView {
+    move || {
+        message.get().map(|message| {
+            view! {
+                <p
+                    class="banner"
+                    data-tone=tone
+                    role=if tone == "success" { "status" } else { "alert" }
+                >
+                    {message}
+                </p>
+            }
+        })
+    }
+}
+
+#[component]
+pub fn Badge(#[prop(into)] status: String) -> impl IntoView {
+    let tone =
+        matches!(status.as_str(), "active" | "placed" | "completed" | "paid").then_some("success");
+    view! { <span class="eu-badge" data-tone=tone>{status}</span> }
+}
+
+#[component]
+pub fn EmptyState(
+    heading: &'static str,
+    body: &'static str,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
+    view! {
+        <div class="eu-empty eu-card">
+            <h2>{heading}</h2>
+            <p class="muted">{body}</p>
+            {children.map(|children| children())}
+        </div>
+    }
+}
+
+#[component]
+pub fn Card(title: &'static str, children: Children) -> impl IntoView {
+    view! {
+        <section class="eu-card" aria-label=title>
+            <h2>{title}</h2>
+            {children()}
+        </section>
+    }
+}
+
+#[component]
+pub fn LinkButton(
+    href: String,
+    label: &'static str,
+    #[prop(optional)] outline: bool,
+) -> impl IntoView {
+    view! {
+        <a
+            class="eu-button"
+            data-variant=if outline { "outline" } else { "default" }
+            href=href
+        >
+            {label}
+        </a>
+    }
+}
+
+/// A labelled native select or textarea, which ecom-ui does not provide.
+#[component]
+pub fn Field(
+    #[prop(into)] id: String,
+    #[prop(into)] label: String,
+    #[prop(optional, into)] error: Signal<Option<String>>,
+    children: Children,
+) -> impl IntoView {
+    let error_id = format!("{id}-error");
+    view! {
+        <div class="eu-field">
+            <label for=id>{label}</label>
+            {children()}
+            {move || {
+                error
+                    .get()
+                    .map(|message| {
+                        view! {
+                            <p class="eu-field-error" id=error_id.clone() role="alert">
+                                {message}
+                            </p>
+                        }
+                    })
+            }}
+        </div>
+    }
+}
+
+/// Formats an RFC 3339 timestamp in the store's time zone.
+pub fn date(value: &str, timezone: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use leptos::wasm_bindgen::JsCast;
+        use web_sys::js_sys::{Array, Date, Function, Object, Reflect, global};
+        let format = || {
+            let parsed = Date::new(&value.into());
+            if parsed.get_time().is_nan() {
+                return None;
+            }
+            let options = Object::new();
+            for (key, setting) in [
+                ("timeZone", timezone),
+                ("dateStyle", "medium"),
+                ("timeStyle", "short"),
+            ] {
+                Reflect::set(&options, &key.into(), &setting.into()).ok()?;
+            }
+            let intl = Reflect::get(&global(), &"Intl".into()).ok()?;
+            let constructor: Function = Reflect::get(&intl, &"DateTimeFormat".into())
+                .ok()?
+                .dyn_into()
+                .ok()?;
+            let formatter =
+                Reflect::construct(&constructor, &Array::of2(&"en".into(), &options)).ok()?;
+            let render: Function = Reflect::get(&formatter, &"format".into())
+                .ok()?
+                .dyn_into()
+                .ok()?;
+            render.call1(&formatter, &parsed).ok()?.as_string()
+        };
+        format().unwrap_or_else(|| value.into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = timezone;
+        value.into()
+    }
+}
+
+#[component]
+pub fn CopyButton(value: String, label: &'static str) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let copy = Callback::new(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let navigator = window().navigator();
+            let clipboard = web_sys::js_sys::Reflect::get(&navigator, &"clipboard".into());
+            // Insecure origins expose no clipboard.
+            if !clipboard.is_ok_and(|c| c.is_object()) {
+                return;
+            }
+            let _ = navigator.clipboard().write_text(&value);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = &value;
+        copied.set(true);
+    });
+    view! {
+        <ecom_ui::Button variant=ecom_ui::ButtonVariant::Outline class="copy" on_click=copy>
+            {move || if copied.get() { t("common.copied") } else { label }}
+        </ecom_ui::Button>
+    }
+}
+
+/// An identifier on one line with a control that copies it.
+#[component]
+pub fn Copyable(value: String, label: &'static str) -> impl IntoView {
+    view! {
+        <span class="copyable">
+            <span class="identifier" title=value.clone()>
+                {value.clone()}
+            </span>
+            <CopyButton value=value label=label/>
+        </span>
+    }
+}
+
+/// Page title on the left with actions on the right.
+#[component]
+pub fn Header(title: &'static str, #[prop(optional)] children: Option<Children>) -> impl IntoView {
+    view! {
+        <header class="page-header">
+            <h1>{title}</h1>
+            <div class="actions">{children.map(|children| children())}</div>
+        </header>
+    }
+}
+
+/// Creates signals for rows added from handlers under the scope that holds them,
+/// so hiding the button that added a row does not dispose it.
+#[derive(Clone, Copy)]
+pub struct Rows(StoredValue<Option<WeakOwner>>);
+
+impl Rows {
+    pub fn here() -> Self {
+        Self(StoredValue::new(
+            Owner::current().map(|owner| owner.downgrade()),
+        ))
+    }
+
+    pub fn make<T>(self, make: impl FnOnce() -> T) -> T {
+        match self
+            .0
+            .with_value(|owner| owner.as_ref().and_then(WeakOwner::upgrade))
+        {
+            Some(owner) => owner.with(make),
+            None => make(),
+        }
+    }
+}
+
+/// Runs a write from an event handler. The future is polled once right away, so it
+/// reads the form before a later navigation can dispose it, then finishes in the background.
+pub fn spawn_write(write: impl Future<Output = ()> + 'static) {
+    let mut write = Box::pin(write);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if write.as_mut().poll(&mut cx).is_pending() {
+        spawn_local(write);
+    }
+}
+
+/// Applies a saved value unless the user changed the field while it was saving.
+pub fn settle<T>(signal: RwSignal<T>, sent: &T, saved: T)
+where
+    T: PartialEq + Send + Sync + 'static,
+{
+    signal.try_update(|current| {
+        if current == sent {
+            *current = saved;
+        }
+    });
+}

@@ -1,0 +1,5 @@
+[build]
+target = "index.html"
+dist = "target/trunk"
+public_url = "/admin/assets/"
+filehash = false

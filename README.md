@@ -1,3 +1,30 @@
 # ecom-rust-admin
 
 Default admin portal. Fork this to customize the admin.
+
+Supported kernel API: **v1** (`/api/v1/admin`).
+
+## Build
+
+Install Rust through rustup; `rust-toolchain.toml` selects the pinned version and the WebAssembly target.
+
+```bash
+sh build.sh
+```
+
+This writes `dist/index.html` and `dist/assets/`. Point the kernel at it with `ECOM_PORTALS__ADMIN_DIR=/path/to/ecom-rust-admin/dist` and open `/admin/`.
+
+## Test
+
+```bash
+cargo test
+```
+
+The browser test needs Node 22.3 or later, Google Chrome, and an `ecom` kernel binary. It starts its own kernel with a temporary SQLite database:
+
+```bash
+sh build.sh
+ECOM_BIN=/path/to/ecom node e2e/admin.e2e.mjs
+```
+
+Set `CHROME_BIN` to use another Chrome, and `E2E_SCREENSHOTS=<dir>` to save screenshots. Without `ECOM_BIN` the script skips.

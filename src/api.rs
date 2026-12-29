@@ -1,0 +1,142 @@
+use ecom_dashboard_core::{ClientError, StoreClient};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct List<T> {
+    pub data: Vec<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Context {
+    pub default_currency: String,
+    pub timezone: String,
+}
+
+pub async fn context(api: &StoreClient) -> Result<Context, ClientError> {
+    api.get("/dashboard_context").await
+}
+
+pub async fn list<T: DeserializeOwned>(
+    api: &StoreClient,
+    path: &str,
+) -> Result<Vec<T>, ClientError> {
+    Ok(api.get::<List<T>>(path).await?.data)
+}
+
+/// One write to the Admin API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub method: &'static str,
+    pub path: String,
+    pub body: Option<Value>,
+}
+
+impl Call {
+    pub fn new(method: &'static str, path: impl Into<String>, body: Option<Value>) -> Self {
+        Self {
+            method,
+            path: path.into(),
+            body,
+        }
+    }
+
+    pub async fn send<T: DeserializeOwned>(&self, api: &StoreClient) -> Result<T, ClientError> {
+        api.request(self.method, &self.path, self.body.clone())
+            .await
+    }
+}
+
+/// Percent-encodes a query value.
+pub fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Money {
+    pub amount: String,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Product {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub category_ids: Vec<String>,
+    pub price: Option<Money>,
+    pub updated_at: String,
+    #[serde(default)]
+    pub media: Vec<Media>,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Variant {
+    pub id: String,
+    pub sku: Option<String>,
+    pub price: Option<Money>,
+    pub stock: i32,
+    pub available_stock: i32,
+    pub option_value_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Media {
+    pub id: String,
+    pub alt: Option<String>,
+    pub original_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OptionType {
+    pub id: String,
+    pub label: String,
+    pub values: Vec<OptionValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OptionValue {
+    pub id: String,
+    pub label: String,
+}
+
+pub fn products_path(search: &str) -> String {
+    let search = search.trim();
+    if search.is_empty() {
+        "/products".into()
+    } else {
+        format!("/products?filter[search][contains]={}", encode(search))
+    }
+}
+
+pub async fn products(api: &StoreClient, search: &str) -> Result<Vec<Product>, ClientError> {
+    list(api, &products_path(search)).await
+}
+
+pub fn money(amount: &str, currency: &str) -> Value {
+    serde_json::json!({ "amount": amount.trim(), "currency": currency })
+}
+
+/// Blank strings become null.
+pub fn optional(value: &str) -> Option<&str> {
+    Some(value.trim()).filter(|value| !value.is_empty())
+}
