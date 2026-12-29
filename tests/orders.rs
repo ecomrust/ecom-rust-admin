@@ -2,12 +2,13 @@ mod common;
 
 use common::signed_in;
 use ecom_dashboard_core::{Permissions, navigation};
-use ecom_rust_admin::api::{Context, products};
+use ecom_rust_admin::api::{Context, Retries, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
-    FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, TrackingForm, cancel,
-    cancel_refusal, fulfillment_error, fulfillment_summary, fulfillments, open_panel, order_rows,
-    orders, payment_list, payment_notice, payments, stale,
+    AmountForm, FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, PaymentAction,
+    TrackingForm, amount_like, cancel, cancel_refusal, fulfillment_error, fulfillment_summary,
+    fulfillments, open_panel, order_rows, orders, payment_error, payment_list, payment_notice,
+    payments, refund_rows, refunds, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -343,5 +344,388 @@ fn reopening_an_open_fulfillment_form_keeps_it() {
         assert!(panel.get_untracked() == Some(fulfill()));
         assert!(open_panel(panel, FulfillmentPanel::Track("f1".into())));
         assert!(open_panel(panel, fulfill()));
+    });
+}
+
+fn flagged(status: &str, capture: bool, void: bool) -> Payment {
+    let mut value = payment(status, false);
+    value["can_capture"] = json!(capture);
+    value["can_void"] = json!(void);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn payment_actions_follow_kernel_flags_and_permissions() {
+    use PaymentAction::{Capture, Void};
+    let writer = perms(&["read_payments", "write_payments"]);
+    assert_eq!(
+        flagged("pending", true, true).actions(&writer),
+        [Capture, Void]
+    );
+    assert_eq!(flagged("completed", false, true).actions(&writer), [Void]);
+    assert!(
+        flagged("processing", false, false)
+            .actions(&writer)
+            .is_empty()
+    );
+    // An abandoned claim still reads processing while the kernel allows a new one.
+    assert_eq!(
+        flagged("processing", true, false).actions(&writer),
+        [Capture]
+    );
+    assert!(
+        flagged("pending", true, true)
+            .actions(&perms(&["read_payments"]))
+            .is_empty()
+    );
+    let mut unknown = flagged("processing", true, true);
+    unknown.outcome_unknown = true;
+    assert!(unknown.actions(&writer).is_empty());
+
+    let call = Void.call("a", "pay1", "");
+    assert_eq!(
+        (call.path.as_str(), call.body),
+        ("/orders/a/payments/pay1/void", None)
+    );
+    assert_eq!(
+        Capture.outcome("completed", false),
+        ("Payment captured.", false)
+    );
+    assert_eq!(
+        Capture.outcome("processing", false),
+        (t("payment.requested"), false)
+    );
+    assert_eq!(Void.outcome("void", false), ("Payment voided.", false));
+    assert!(Void.outcome("pending", false).1);
+}
+
+#[test]
+fn capture_defaults_to_the_full_amount() {
+    Owner::new().with(|| {
+        let pay = flagged("pending", true, true);
+        let form = AmountForm::new();
+        form.reset(PaymentAction::Capture, &pay);
+        assert_eq!(form.amount.get_untracked(), "52.50");
+        form.amount.set(" 052.5 ".into());
+        let amount = form.check(PaymentAction::Capture, &pay).unwrap();
+        assert_eq!(amount, "52.50");
+        let call = PaymentAction::Capture.call("a", "pay1", &amount);
+        assert_eq!(call.path, "/orders/a/payments/pay1/capture");
+        assert_eq!(call.body.unwrap(), json!({ "amount": "52.50" }));
+        assert_eq!(
+            PaymentAction::Capture.confirmation(&pay, &amount),
+            "USD 52.50 will be collected through Pay later."
+        );
+        for (typed, key) in [
+            ("10", "payment.capture_full"),
+            ("0.00", "payment.amount_invalid"),
+            ("-1", "payment.amount_invalid"),
+            ("52.501", "payment.amount_invalid"),
+        ] {
+            form.amount.set(typed.into());
+            assert_eq!(form.check(PaymentAction::Capture, &pay), None);
+            assert_eq!(form.errors.get_untracked()["amount"], t(key));
+        }
+    });
+    assert_eq!(amount_like("1200", "900").as_deref(), Some("1200"));
+    assert_eq!(amount_like("1.5", "900"), None);
+    assert_eq!(amount_like("0.5", "9.000").as_deref(), Some("0.500"));
+
+    let (fake, client) = signed_in();
+    fake.reply(
+        "POST /orders/a/cancel",
+        409,
+        json!({ "error": { "code": "provider_outcome_unknown", "message": "no" } }),
+    );
+    let err = block_on(cancel(&client.store("s1"), "a")).unwrap_err();
+    assert_eq!(payment_error(&err, "banner", &[]), t("payment.unknown"));
+}
+
+#[test]
+fn refunds_stay_within_the_refundable_balance() {
+    use PaymentAction::Refund;
+    let mut pay = flagged("completed", false, false);
+    pay.refundable_amount = "20.00".into();
+    let refunder = perms(&["read_payments", "write_refunds"]);
+    assert_eq!(pay.actions(&refunder), [Refund]);
+    assert!(
+        pay.actions(&perms(&["write_payments", "read_refunds"]))
+            .is_empty()
+    );
+    let mut spent = pay.clone();
+    spent.refundable_amount = "0.00".into();
+    assert!(spent.actions(&refunder).is_empty());
+
+    Owner::new().with(|| {
+        let form = AmountForm::new();
+        form.reset(Refund, &pay);
+        assert_eq!(form.amount.get_untracked(), "");
+        for (typed, key) in [
+            ("", "payment.amount_invalid"),
+            ("0", "payment.amount_invalid"),
+            ("20.01", "refund.exceeds"),
+            ("100", "refund.exceeds"),
+        ] {
+            form.amount.set(typed.into());
+            assert_eq!(form.check(Refund, &pay), None);
+            assert_eq!(form.errors.get_untracked()["amount"], t(key));
+        }
+        form.amount.set("9.5".into());
+        assert_eq!(form.check(Refund, &pay).as_deref(), Some("9.50"));
+        form.amount.set("20".into());
+        let amount = form.check(Refund, &pay).unwrap();
+        let call = Refund.call("a", "pay1", &amount);
+        assert_eq!(call.path, "/orders/a/refunds");
+        assert_eq!(
+            call.body.unwrap(),
+            json!({ "payment_id": "pay1", "amount": "20.00" })
+        );
+        assert_eq!(
+            Refund.confirmation(&pay, &amount),
+            "USD 20.00 will be refunded to Pay later. This cannot be undone."
+        );
+    });
+    assert_eq!(
+        Refund.outcome("completed", false),
+        ("Refund issued.", false)
+    );
+    assert_eq!(
+        Refund.outcome("requested", false),
+        ("Refund in progress.", false)
+    );
+    assert_eq!(
+        Refund.outcome("failed", false),
+        (t("refund.issue_error"), true)
+    );
+}
+
+#[test]
+fn refunds_need_read_refunds_and_render() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    assert_eq!(
+        block_on(refunds(&api, &perms(&["read_payments"]), "a")),
+        Ok(None)
+    );
+    assert!(fake.keys().is_empty());
+    fake.reply(
+        "GET /orders/a/refunds",
+        200,
+        json!({ "data": [
+            { "id": "r1", "payment_id": "pay1", "amount": "9.50", "currency": "USD", "status": "completed",
+              "outcome_unknown": false, "created_at": "2026-12-29T05:56:10.000Z" },
+            { "id": "r2", "payment_id": "pay1", "amount": "1.00", "currency": "USD", "status": "requested",
+              "outcome_unknown": true, "created_at": "2026-12-29T06:56:10.000Z" }
+        ], "meta": { "has_more": false } }),
+    );
+    let list = block_on(refunds(&api, &perms(&["read_refunds"]), "a"))
+        .unwrap()
+        .unwrap();
+    let html = Owner::new().with(|| refund_rows(list, "UTC").to_html());
+    for text in [
+        "Amount",
+        "Status",
+        "Date",
+        "USD 9.50",
+        "completed",
+        "outcome_unknown",
+        "2026",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "refund_amount_exceeds_balance", "message": "no" } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    assert_eq!(payment_error(&err, "banner", &[]), t("refund.exceeds"));
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "currency_mismatch", "message": "no" } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    assert_eq!(
+        payment_error(&err, "banner", &[]),
+        t("error.currency_mismatch")
+    );
+}
+
+#[test]
+fn unsettled_payment_writes_retry_with_the_same_key() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let route = "POST /orders/a/refunds";
+    Owner::new().with(|| {
+        let retries = Retries::new();
+        let refund = |amount: &str| PaymentAction::Refund.call("a", "pay1", amount);
+        let send = |amount: &str| {
+            let result =
+                block_on(retries.send::<ecom_rust_admin::orders::Refund>(&api, refund(amount)));
+            let key = fake
+                .calls
+                .borrow()
+                .last()
+                .unwrap()
+                .header("Idempotency-Key")
+                .unwrap()
+                .to_owned();
+            (result, key)
+        };
+        let done = json!({ "amount": "30.00", "currency": "USD", "status": "completed",
+            "created_at": "2026-12-29T05:56:10.000Z" });
+        let refuse = |status: u16, code: &str| {
+            fake.reply(
+                route,
+                status,
+                json!({ "error": { "code": code, "message": "no" } }),
+            );
+        };
+
+        fake.drop_next(route);
+        let (result, first) = send("30.00");
+        assert_eq!(result.unwrap_err().code(), "network_error");
+        assert!(retries.holds(&refund("30.00")));
+
+        let mut pay = flagged("completed", false, false);
+        pay.refundable_amount = "22.50".into();
+        let form = AmountForm::new();
+        form.amount.set("30".into());
+        assert_eq!(form.check(PaymentAction::Refund, &pay), None);
+        let retry = form.check_with(PaymentAction::Refund, &pay, |a| retries.holds(&refund(a)));
+        assert_eq!(retry.as_deref(), Some("30.00"));
+
+        refuse(500, "internal_error");
+        let (_, other) = send("10.00");
+        assert_ne!(other, first);
+        fake.reply(route, 201, json!({}));
+        let (result, again) = send("30.00");
+        assert_eq!(result.unwrap_err().code(), "decode_error");
+        assert_eq!(again, first);
+        refuse(409, "idempotency_key_in_progress");
+        assert_eq!(send("30.00").1, first);
+        refuse(429, "rate_limit_exceeded");
+        assert_eq!(send("30.00").1, first);
+        fake.reply(route, 201, done.clone());
+        let (result, last) = send("30.00");
+        assert!(result.is_ok());
+        assert_eq!(last, first);
+        assert!(!retries.holds(&refund("30.00")));
+
+        refuse(503, "provider_unavailable");
+        assert_eq!(send("10.00").1, other);
+        assert!(!retries.holds(&refund("10.00")));
+        fake.reply(route, 201, done);
+        assert_ne!(send("30.00").1, first);
+    });
+}
+
+#[test]
+fn failures_before_the_key_is_read_keep_a_held_key() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    let route = "POST /orders/a/refunds";
+    let error = |code: &str| json!({ "error": { "code": code, "message": "no" } });
+    Owner::new().with(|| {
+        let retries = Retries::new();
+        let call = PaymentAction::Refund.call("a", "pay1", "5.00");
+        let send = || {
+            let before = fake.calls.borrow().len();
+            let result = block_on(retries.send::<Value>(&api, call.clone()));
+            let key = fake.calls.borrow()[before]
+                .header("Idempotency-Key")
+                .unwrap()
+                .to_owned();
+            (result.unwrap_err().code().to_owned(), key)
+        };
+        fake.drop_next(route);
+        let (_, key) = send();
+
+        fake.reply(route, 401, error("invalid_token"));
+        fake.reply("POST /auth/refresh", 409, error("refresh_in_progress"));
+        fake.reply("POST /auth/refresh", 409, error("refresh_in_progress"));
+        assert_eq!(send(), ("refresh_in_progress".to_owned(), key.clone()));
+        assert!(retries.holds(&call));
+
+        for (status, code) in [
+            (400, "store_required"),
+            (400, "invalid_idempotency_key"),
+            (403, "access_denied"),
+            (409, "refresh_in_progress"),
+            (413, "request_too_large"),
+            (422, "channel_mismatch"),
+            (422, "channel_not_found"),
+            (422, "validation_error"),
+            (422, "idempotency_key_reused"),
+            (404, "http_error"),
+        ] {
+            fake.reply(route, status, error(code));
+            assert_eq!(send(), (code.to_owned(), key.clone()));
+            assert!(retries.holds(&call), "{code}");
+        }
+
+        fake.reply(
+            route,
+            422,
+            json!({ "error": { "code": "validation_error", "message": "no", "fields": { "amount": ["amount is invalid"] } } }),
+        );
+        assert_eq!(send().1, key);
+        assert!(!retries.holds(&call));
+
+        fake.drop_next(route);
+        let (_, next) = send();
+        assert_ne!(next, key);
+        fake.reply(route, 401, error("invalid_token"));
+        fake.reply("POST /auth/refresh", 401, error("invalid_refresh_token"));
+        assert_eq!(send(), ("invalid_refresh_token".to_owned(), next));
+        assert!(retries.holds(&call));
+    });
+}
+
+#[test]
+fn held_payment_writes_name_their_action() {
+    for (action, amount) in [
+        (PaymentAction::Capture, "52.50"),
+        (PaymentAction::Void, ""),
+        (PaymentAction::Refund, "10.00"),
+    ] {
+        let call = action.call("a", "pay1", amount);
+        assert_eq!(
+            PaymentAction::of(&call),
+            Some((action, "pay1".to_owned(), amount.to_owned()))
+        );
+    }
+    assert!(PaymentAction::Refund.allowed(&perms(&["write_refunds"])));
+    assert!(!PaymentAction::Refund.allowed(&perms(&["write_payments"])));
+    assert!(PaymentAction::Void.allowed(&perms(&["write_payments"])));
+}
+
+#[test]
+fn refused_payment_writes_always_show_a_message() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    fake.reply(
+        "POST /orders/a/cancel",
+        422,
+        json!({ "error": { "code": "refund_amount_exceeds_balance", "message": "no",
+            "fields": { "amount": ["is more than the remaining balance"] } } }),
+    );
+    let err = block_on(cancel(&api, "a")).unwrap_err();
+    Owner::new().with(|| {
+        let form = AmountForm::new();
+        let card = RwSignal::new(None);
+        assert!(!form.refuse(PaymentAction::Refund, &err, false, card));
+        assert_eq!(card.get_untracked().as_deref(), Some(t("refund.exceeds")));
+        assert_eq!(form.error.get_untracked(), None);
+
+        card.set(None);
+        assert!(form.refuse(PaymentAction::Refund, &err, true, card));
+        assert_eq!(form.errors.get_untracked()["amount"], t("refund.exceeds"));
+        assert_eq!(
+            form.error.get_untracked().as_deref(),
+            Some(t("refund.issue_error"))
+        );
+        assert_eq!(card.get_untracked(), None);
     });
 }

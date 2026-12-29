@@ -164,7 +164,10 @@ class Page {
       this.requests.push({ method: params.request.method, url: params.request.url });
     }
     if (method === "Fetch.requestPaused" && params.responseStatusCode !== undefined) {
+      const rewriter = this.rewriter;
       this.rewrite(params).catch((err) => {
+        // Turning interception off releases requests that were still paused.
+        if (rewriter !== this.rewriter && /Invalid InterceptionId|Fetch domain is not enabled/i.test(err.message)) return;
         this.problems.push(`rewrite failed: ${err.message}`);
         this.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
       });
@@ -194,9 +197,15 @@ class Page {
   }
 
   async rewrite(params) {
+    // Interception may be turned off while this response is being read.
+    const rewriter = this.rewriter;
+    if (this.dropping?.(params.request)) {
+      return this.send("Fetch.failRequest", { requestId: params.requestId, errorReason: "ConnectionReset" });
+    }
+    if (!rewriter) return this.send("Fetch.continueRequest", { requestId: params.requestId });
     const { body, base64Encoded } = await this.send("Fetch.getResponseBody", { requestId: params.requestId });
     const text = base64Encoded ? Buffer.from(body, "base64").toString() : body;
-    const next = text ? await this.rewriter(params.request, JSON.parse(text)) : null;
+    const next = text ? await rewriter(params.request, JSON.parse(text)) : null;
     if (!next) return this.send("Fetch.continueRequest", { requestId: params.requestId });
     await this.send("Fetch.fulfillRequest", {
       requestId: params.requestId,
@@ -211,6 +220,12 @@ class Page {
     this.rewriter = handler;
     if (handler) await this.send("Fetch.enable", { patterns: [{ urlPattern: pattern, requestStage: "Response" }] });
     else await this.send("Fetch.disable");
+  }
+
+  // Lets matching requests reach the kernel and loses their responses.
+  async losing(match) {
+    this.dropping = match;
+    await this.rewriting(match ? () => null : null);
   }
 
   async intercepting(handler) {
