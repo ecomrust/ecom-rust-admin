@@ -901,7 +901,7 @@ pub fn reservation_rows(
                 ),
                 (None, cart) => (
                     view! {
-                        <span class="actions start nowrap">
+                        <span class="actions start holder">
                             {t("reservation.cart")}
                             {cart.clone().map(|id| view! { <Copyable value=id label=t("reservation.copy_cart")/> })}
                         </span>
@@ -1064,7 +1064,7 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                         </div>
                     </header>
                     {level.is_empty().then(|| view! {
-                        <EmptyState heading=t("stock.detail_empty") body=t("stock.detail_empty_body")/>
+                        <div class="notice"><EmptyState heading=t("stock.detail_empty") body=t("stock.detail_empty_body")/></div>
                     })}
                     <div class=if writable { "editor" } else { "stack" }>
                         <div class="stack">
@@ -1139,24 +1139,21 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                                     view! { {body} <Pager cursor=held_cursor next=page.meta.next_cursor/> }
                                 })}
                             </Card>
-                            <Card title=t("movement.title")>
-                                {moved.view_as(Some(5), t("movement.loading"), t("movement.error"), move |page: Page<Movement>| {
-                                    let body = if page.data.is_empty() {
-                                        view! { <EmptyState heading=t("movement.empty") body=t("movement.empty_body")/> }.into_any()
-                                    } else {
-                                        view! {
-                                            <p class="eu-label">{items(page.data.len())}</p>
-                                            {store.with_value(|s| movement_rows(page.data, s, &timezone, orders))}
-                                        }
-                                        .into_any()
-                                    };
-                                    view! { {body} <Pager cursor=moved_cursor next=page.meta.next_cursor/> }
-                                })}
-                            </Card>
                         </div>
                         {writable.then(|| view! {
                             <div class="stack">
                                 <Card title=t("stock.actions")>
+                                    <div class="actions start">
+                                        <LinkButton
+                                            href=href(&format!(
+                                                "transfers?new&variant_id={}&stock_location_id={}",
+                                                encode(&level.variant_id),
+                                                encode(&level.stock_location_id),
+                                            ))
+                                            label=t("transfer.create")
+                                            outline=true
+                                        />
+                                    </div>
                                     <div class="divider">
                                         <Button variant=ButtonVariant::Destructive disabled=busy on_click=Callback::new(move |_| confirm.set(true))>
                                             {t("stock.remove")}
@@ -1166,6 +1163,20 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                             </div>
                         })}
                     </div>
+                    <Card title=t("movement.title")>
+                        {moved.view_as(Some(5), t("movement.loading"), t("movement.error"), move |page: Page<Movement>| {
+                            let body = if page.data.is_empty() {
+                                view! { <EmptyState heading=t("movement.empty") body=t("movement.empty_body")/> }.into_any()
+                            } else {
+                                view! {
+                                    <p class="eu-label">{items(page.data.len())}</p>
+                                    {store.with_value(|s| movement_rows(page.data, s, &timezone, orders))}
+                                }
+                                .into_any()
+                            };
+                            view! { {body} <Pager cursor=moved_cursor next=page.meta.next_cursor/> }
+                        })}
+                    </Card>
                 }
             })}
             <ConfirmDialog

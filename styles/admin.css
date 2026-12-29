@@ -545,3 +545,20 @@ legend.small {
 .eu-card .eu-empty h2 {
   font-size: var(--eu-text-base);
 }
+
+.variant-list:empty {
+  display: none;
+}
+
+.totals dd {
+  text-align: end;
+}
+
+.notice > .eu-empty.eu-card {
+  gap: var(--eu-space-2);
+  padding-block: var(--eu-space-3);
+}
+
+.holder .identifier {
+  max-inline-size: 12ch;
+}
