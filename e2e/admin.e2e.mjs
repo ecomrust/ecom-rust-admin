@@ -1289,6 +1289,9 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.fill("#payment-amount", "5");
   await page.click("Mark delivered", 'section[aria-label="Fulfillment"]');
   await page.see("Fulfillment marked delivered.");
+  // The fulfillment list reloads after this notice and moves the payment card.
+  await until("fulfillments reloaded", () => page.eval(() =>
+    [...document.querySelectorAll('section[aria-label="Fulfillment"] li .eu-badge')].some((b) => b.innerText === "delivered")));
   assert.equal(await page.value("#payment-amount"), "5");
   await page.click("Close form", capture);
   await page.viewport(375, 812);
