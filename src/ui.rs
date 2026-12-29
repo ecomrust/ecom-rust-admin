@@ -127,6 +127,12 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
+    /// Shows a value fetched elsewhere and drops any load still in flight.
+    pub fn replace(&self, value: Result<T, ClientError>) {
+        self.run.try_update_value(|run| *run += 1);
+        self.state.try_set(Some(value));
+    }
+
     pub fn reload(&self) {
         self.attempt.try_update(|n| *n += 1);
     }

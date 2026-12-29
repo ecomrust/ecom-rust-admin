@@ -544,7 +544,12 @@ async function run() {
   await page.click("Keep order", "dialog[open]");
   await until("dialog closed", async () => !(await page.exists("dialog[open]")));
   await page.click("Cancel order");
+  const releasePayments = await hold("/payments");
   await page.click("Cancel order", "dialog[open]");
+  await releasePayments.held();
+  assert.ok(await page.eval(() => document.querySelector('section[aria-label="Payment"]').innerText.includes("Pay later")), "payments stay while reloading");
+  assert.equal(await page.exists('section[aria-label="Payment"] [role="status"][aria-busy="true"]'), false);
+  await releasePayments();
   await page.see("canceled");
   await until("payment voided", () => page.eval(() => document.querySelector('section[aria-label="Payment"]')?.innerText.includes("void")));
   assert.equal(await page.disabled("Cancel order"), undefined);
@@ -554,6 +559,7 @@ async function run() {
   await deliverySettings({ store, base });
   const shipped = await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await payments({ store, base, orders: shipped });
+  await paymentMethods({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -827,6 +833,27 @@ function accents() {
   return page.eval(() => [...document.querySelectorAll('main .eu-button[data-variant="default"]')].filter((b) => b.getClientRects().length).length);
 }
 
+// Holds the next GET response for `suffix` until the returned release runs.
+async function hold(suffix) {
+  let open;
+  const gate = new Promise((done) => (open = done));
+  let caught = false;
+  await page.rewriting(async (req) => {
+    if (req.method === "GET" && new URL(req.url).pathname.endsWith(suffix)) {
+      caught = true;
+      await gate;
+    }
+    return null;
+  });
+  const release = async () => {
+    open();
+    await page.settled();
+    await page.rewriting(null);
+  };
+  release.held = () => until(`held ${suffix}`, () => caught);
+  return release;
+}
+
 function as(permissions) {
   return page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions } : null));
 }
@@ -1098,6 +1125,38 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   await page.see("This fulfillment changed since you opened it. Its current status is shown.");
   await badge("fulfilled");
 
+  // A fulfillment that changed before its form opened reloads the order with every control held.
+  let stale = true;
+  let opened = false;
+  let openOrder;
+  const orderGate = new Promise((done) => (openOrder = done));
+  let orderHeld = false;
+  await page.rewriting(async (req, body) => {
+    if (stale && req.url.endsWith("/fulfillments")) {
+      stale = false;
+      return { ...body, data: body.data.map((f, i) => (i === 1 ? { ...f, status: "unfulfilled", tracking_number: null, fulfilled_at: null } : f)) };
+    }
+    if (opened && req.method === "GET" && req.url.endsWith(`/orders/${other.id}`)) {
+      orderHeld = true;
+      await orderGate;
+    }
+    return null;
+  });
+  await page.reload();
+  await until("stale fulfillment", () => page.disabled("Fulfill items").then((d) => d === false));
+  opened = true;
+  await page.click("Fulfill items", ".page-header");
+  await until("held order", () => orderHeld);
+  assert.equal(await page.disabled("Edit tracking"), true);
+  openOrder();
+  await page.see("This fulfillment changed since you opened it. Its current status is shown.");
+  await page.rewriting(null);
+  await page.click("Edit tracking", `li[aria-label="${other.number}-F1"]`);
+  await page.fill("#tracking-number", "kept");
+  await page.settled();
+  assert.equal(await page.value("#tracking-number"), "kept");
+  await page.click("Close form", card);
+
   await page.rewriting((req, body) => {
     if (!req.url.endsWith("/fulfillments")) return null;
     const f = { ...body.data[0], status: "unfulfilled", tracking_number: null, fulfilled_at: null };
@@ -1226,7 +1285,11 @@ async function payments({ store, base, orders: [order, other] }) {
   await until("refund reopened again", () => page.exists(refund));
   await page.fill("#payment-amount", "30.00");
   await page.click("Issue refund", refund);
+  const releaseRefunds = await hold("/refunds");
   await page.click("Issue refund", "dialog[open]");
+  await releaseRefunds.held();
+  assert.equal(await page.exists('section[aria-label="Refunds"] [role="status"][aria-busy="true"]'), false, "refunds stay while reloading");
+  await releaseRefunds();
   await page.see("Refund issued.");
   assert.equal((await refunds()).length, 1);
   assert.equal(await page.disabled("Retry refund"), undefined);
@@ -1286,8 +1349,15 @@ async function payments({ store, base, orders: [order, other] }) {
   await page.goto(otherUrl);
   await page.click("Capture payment", card);
   await page.fill("#payment-amount", "5");
+  const release = await hold("/fulfillments");
   await page.click("Mark delivered", 'section[aria-label="Fulfillment"]');
+  await release.held();
+  assert.ok(await page.exists('section[aria-label="Fulfillment"] li'), "fulfillments stay while reloading");
+  assert.equal(await page.exists('section[aria-label="Fulfillment"] [role="status"][aria-busy="true"]'), false);
+  await release();
   await page.see("Fulfillment marked delivered.");
+  assert.ok(await page.eval(() =>
+    [...document.querySelectorAll('section[aria-label="Fulfillment"] li .eu-badge')].some((b) => b.innerText === "delivered")));
   assert.equal(await page.value("#payment-amount"), "5");
   await page.click("Close form", capture);
   await page.viewport(375, 812);
@@ -1304,8 +1374,24 @@ async function payments({ store, base, orders: [order, other] }) {
   await checkLayouts("void-error");
   await page.viewport(375, 812);
   await page.click("Void payment", card);
+  // A failed order read after a write is retried while the page stays held.
+  let reads = 0;
+  let openRead;
+  const readGate = new Promise((done) => (openRead = done));
+  await page.rewriting(async (req) => {
+    if (req.method === "GET" && req.url.endsWith(`/orders/${other.id}`)) {
+      reads += 1;
+      if (reads === 1) return { unexpected: true };
+      await readGate;
+    }
+    return null;
+  });
   await page.click("Void payment", "dialog[open]");
+  await until("order read retried", () => reads === 2);
+  assert.equal(await page.eval((card) => [...document.querySelectorAll(`${card} button`)].filter((b) => b.getClientRects().length).every((b) => b.disabled), card), true);
+  openRead();
   await page.see("Payment voided.");
+  await page.rewriting(null);
   assert.equal((await payment(other)).status, "void");
   assert.equal(await page.disabled("Void payment"), undefined);
   assert.equal(await page.disabled("Capture payment"), undefined);
@@ -1344,4 +1430,205 @@ async function payments({ store, base, orders: [order, other] }) {
   await until("refunds again", () => page.exists('section[aria-label="Refunds"] tbody'));
   await page.click("Back to orders");
   await until("list shows refunded", () => page.eval((n) => [...document.querySelectorAll("tbody tr")].some((r) => r.innerText.includes(n) && r.innerText.includes("refunded")), order.number));
+}
+
+async function paymentMethods({ store, base, shopper, variant, method }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/settings/payments`;
+  const methods = async () => (await api("GET", "/admin/payment_methods", staff)).data;
+  const saveError = "Could not save this payment method. Fix the highlighted fields and save again.";
+  const inUse = "Payments are still open on this method. Turn it off instead.";
+  const cart = async () => {
+    const created = await api("POST", "/store/carts", shopper, {});
+    const guest = { ...shopper, "x-ecom-cart-token": created.token };
+    const path = `/store/carts/${created.id}`;
+    await api("POST", `${path}/items`, guest, { variant_id: variant, quantity: 1 });
+    await api("PATCH", path, guest, {
+      email: "pay@example.com",
+      delivery_method_id: method,
+      shipping_address: { first_name: "Sam", last_name: "Buyer", address1: "3 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+    });
+    return { guest, path };
+  };
+  const remove = async () => {
+    await page.click("Delete payment method");
+    await page.see("Shoppers will no longer be able to pay with this method.");
+    await page.click("Delete payment method", "dialog[open]");
+  };
+
+  step("payment methods");
+  if (kernel.stripe) kernel.cli("plugin", "install", "bundled:ecom.stripe");
+  await page.goto(`${base}/settings`);
+  await page.see("Selling");
+  await checkLayouts("settings-payments");
+  await page.click("Payments", "main");
+  await page.see("Pay later");
+  assert.equal(await accents(), 1);
+
+  await page.click("Add payment method");
+  await page.see("Choose a provider and the name shoppers see at checkout.");
+  await page.click("Add payment method", "form");
+  await page.see(saveError);
+  await until("name error", () => page.exists('#payment-name[aria-invalid="true"]'));
+  await page.choose("#payment-provider", "Offline");
+  assert.equal(await page.exists("#payment-secret_key"), false);
+  await page.fill("#payment-name", "Cash on pickup");
+  await page.fill("#payment-description", "Pay when you collect your order.");
+  assert.equal(await accents(), 1);
+  await page.click("Add payment method", "form");
+  await page.see("Payment method saved.");
+  await until("form closed", async () => (await page.path()) === `/admin/${store}/settings/payments`);
+  const cash = (await methods()).find((m) => m.name === "Cash on pickup");
+  assert.equal(cash.provider, "ecom.payments:offline");
+
+  await page.click("Cash on pickup");
+  await page.gone("Payment method saved.");
+  await until("cash editor", async () => (await page.value("#payment-name")) === "Cash on pickup");
+  assert.equal(await page.exists("#payment-provider"), false);
+  await page.fill("#payment-name", "Cash");
+  await page.fill("#payment-description", "");
+  await page.click("Active");
+  await page.click("Save payment method");
+  await page.see("Payment method saved.");
+  const edited = await api("GET", `/admin/payment_methods/${cash.id}`, staff);
+  assert.equal(edited.name, "Cash");
+  assert.equal(edited.description, null);
+  assert.equal(edited.active, false);
+  await until("cash disabled", () => page.eval(() => [...document.querySelectorAll("tbody tr")].some((r) => r.innerText.includes("Cash") && r.innerText.includes("disabled"))));
+
+  await api("PATCH", `/admin/payment_methods/${cash.id}`, staff, { active: true });
+  const offline = await cart();
+  await api("POST", `${offline.path}/payments`, offline.guest, { payment_method_id: cash.id });
+  const ready = await api("GET", offline.path, offline.guest);
+  const placed = (await api("POST", `${offline.path}/complete`, offline.guest, { expected_total: ready.total })).order;
+  await page.goto(`${url}?edit=${cash.id}`);
+  await remove();
+  await page.see(inUse);
+  await checkLayouts("payment-method-in-use", { mobile: true });
+  const [held] = (await api("GET", `/admin/orders/${placed.id}/payments`, staff)).data;
+  await api("POST", `/admin/orders/${placed.id}/payments/${held.id}/void`, staff, {});
+  await page.click("Delete payment method");
+  await page.click("Keep payment method", "dialog[open]");
+  await remove();
+  await page.see("Payment method deleted.");
+  await page.gone("Cash");
+
+  let target = (await methods())[0];
+  if (kernel.stripe) {
+    step("stripe payment method");
+    await page.click("Add payment method");
+    await page.choose("#payment-provider", "Stripe");
+    await until("secret fields", () => page.exists('input#payment-secret_key[type="password"]'));
+    assert.ok(await page.exists('input#payment-webhook_secret[type="password"]'));
+    await page.fill("#payment-name", "Card");
+    await page.click("Add payment method", "form");
+    await until("secret required", () => page.exists('#payment-secret_key[aria-invalid="true"]'));
+    await checkLayouts("stripe-new");
+    await page.fill("#payment-secret_key", "sk_test_local_mock");
+    await page.click("Add payment method", "form");
+    await until("webhook URL", () => page.exists("#payment-webhook-url"));
+    await page.see("Payment method saved.");
+    const card = (await methods()).find((m) => m.name === "Card");
+    target = card;
+    assert.equal(await page.path(), `/admin/${store}/settings/payments?edit=${card.id}`);
+    assert.equal(await page.eval(() => document.querySelector("#payment-webhook-url").innerText), card.webhook_url);
+    assert.equal(await page.value("#payment-secret_key"), "");
+    assert.equal(await page.value("#payment-webhook_secret"), "");
+    await page.see("A secret is stored. Leave this blank to keep it.");
+    await page.see("No secret is stored yet.");
+    await page.eval(() => {
+      const write = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = (text) => ((window.copied = text), write(text).catch(() => {}));
+    });
+    await page.click("Copy URL");
+    await page.see("Copied");
+    assert.equal(await page.eval(() => window.copied), card.webhook_url);
+    assert.equal(await accents(), 1);
+    await checkLayouts("stripe-editor", { desktop: true, mobile: true });
+
+    await page.fill("#payment-webhook_secret", "whsec_local_mock");
+    await page.click("Save payment method");
+    await until("editor closed", async () => !(await page.path()).includes("?"));
+    const saved = await api("GET", `/admin/payment_methods/${card.id}`, staff);
+    assert.equal(saved.secrets.secret_key, card.secrets.secret_key);
+    assert.ok(saved.secrets.webhook_secret);
+    await checkLayouts("payment-methods", { desktop: true });
+
+    // The stored key still opens a checkout on the mock, and that open session blocks deletion.
+    const settings = await api("GET", "/admin/store", staff);
+    await api("PATCH", "/admin/store", staff, { storefront_url: "https://shop.example", lock_version: settings.lock_version });
+    const hosted = await cart();
+    const session = await api("POST", `${hosted.path}/payment_sessions`, hosted.guest, { payment_method_id: card.id, return_url: "https://shop.example/return" });
+    const redirect = session.client_data.redirect_url;
+    assert.ok(redirect.startsWith(kernel.stripe), redirect);
+    await page.click("Card");
+    await page.viewport(375, 812);
+    await remove();
+    await page.see(inUse);
+    // The refusal shows where staff are looking, without scrolling.
+    assert.ok(await page.eval((text) => {
+      const banner = [...document.querySelectorAll('[role="alert"]')].find((b) => b.innerText.includes(text));
+      const box = banner.getBoundingClientRect();
+      return window.scrollY > 0 && box.top >= 0 && box.bottom <= window.innerHeight;
+    }, inUse), "delete refusal is on screen");
+    await page.viewport(1280, 900);
+    const paid = await fetch(`${redirect}/pay`, { method: "POST", redirect: "manual" });
+    assert.equal(paid.status, 303);
+    const done = await api("POST", `${hosted.path}/payment_sessions/${session.id}/complete`, hosted.guest, {});
+    assert.equal(done.status, "completed");
+    await page.click("Close form");
+  } else {
+    console.log("skipped: Stripe payment method steps need stripe-mock beside ECOM_BIN or at STRIPE_MOCK_BIN");
+  }
+
+  step("payment method permissions and errors");
+  await as(["read_settings"]);
+  await page.goto(`${url}?new`);
+  await page.see(target.name);
+  assert.ok(!(await page.text()).includes("Add payment method"));
+  await page.click(target.name);
+  await until("read-only method", () => page.exists('section[aria-label="Payment method"] dl'));
+  assert.equal(await page.exists("#payment-name"), false);
+  assert.equal(await page.disabled("Delete payment method"), undefined);
+  if (target.webhook_url) await page.see("Copy URL");
+  await checkLayouts("payment-method-read-only");
+  await as(["read_delivery_methods"]);
+  await page.goto(`${base}/settings`);
+  await page.see("Shipping");
+  assert.ok(!(await page.text()).includes("Selling"));
+  page.requests.length = 0;
+  await page.goto(url);
+  await page.settled();
+  await until("signed in", () => page.requests.some((r) => r.url.endsWith("/me")));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/payment_methods")), false);
+
+  await page.rewriting((req, body) => (req.url.endsWith("/payment_methods") ? { ...body, data: [] } : null));
+  await page.goto(url);
+  await page.see("No payment methods yet");
+  await page.see("Add a payment method so shoppers can check out.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("payment-methods-empty");
+  await page.rewriting((req, body) => (req.url.endsWith("/payment_providers") ? { ...body, data: [] } : null));
+  await page.goto(`${url}?new`);
+  await page.see("Choose a provider and the name shoppers see at checkout.");
+  assert.equal(await page.exists("#payment-name"), false);
+  await checkLayouts("payment-providers-empty");
+  await page.rewriting(null);
+
+  await loadFails("/payment_methods", url, "Could not load payment methods. Retry, or sign in again if your session expired.");
+  await loadFails(`/payment_methods/${target.id}`, `${url}?edit=${target.id}`, "Could not load this payment method. Retry, or return to payment methods.");
+  await loadFails("/payment_providers", `${url}?new`, "Could not load payment providers. Retry, or return to payment methods.");
+  await until("providers again", () => page.exists("#payment-provider"));
+  await page.goto(`${url}?edit=00000000-0000-7000-8000-000000000000`);
+  await page.see("This page does not exist.");
+
+  if (kernel.stripe) {
+    await page.goto(`${url}?edit=${target.id}`);
+    await remove();
+    await page.see("Payment method deleted.");
+    await page.gone("Card");
+  }
+  await page.click("Back to settings");
+  await until("settings", async () => (await page.path()).endsWith("/settings"));
 }

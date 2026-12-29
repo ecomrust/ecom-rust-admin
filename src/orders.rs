@@ -375,31 +375,49 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             } else {
                 None
             };
+            let path = |list: &str| format!("/orders/{}/{list}", encode(&id));
+            let shipped = if shipping.is_some() && (result.is_ok() || refused) {
+                Some(api::list::<Fulfillment>(&api, &path("fulfillments")).await)
+            } else {
+                None
+            };
+            let (paid_now, refunded) = if result.is_ok() {
+                (
+                    match billing {
+                        Some(_) => Some(api::list::<Payment>(&api, &path("payments")).await),
+                        None => None,
+                    },
+                    match returned {
+                        Some(_) => Some(api::list::<Refund>(&api, &path("refunds")).await),
+                        None => None,
+                    },
+                )
+            } else {
+                (None, None)
+            };
             if busy.is_disposed() {
                 return;
             }
             busy.set(false);
-            if let Some(shipping) = shipping
-                && (result.is_ok() || refused)
-            {
+            if let (Some(shipping), Some(shipped)) = (shipping, shipped) {
                 shipping.panel.set(None);
-                shipping.list.reload();
+                shipping.list.replace(shipped);
             }
             match result {
                 Ok(order) => {
-                    show_order(detail, order);
-                    if let Some(billing) = billing {
+                    show_order(detail, Ok(order));
+                    if let (Some(billing), Some(paid_now)) = (billing, paid_now) {
                         billing.panel.set(None);
-                        billing.list.reload();
+                        billing.list.replace(paid_now);
                     }
-                    if let Some(returned) = returned {
-                        returned.reload();
+                    if let (Some(returned), Some(refunded)) = (returned, refunded) {
+                        returned.replace(refunded);
                     }
                 }
                 Err(err) if refused => {
                     let message = cancel_refusal(fresh.as_ref(), &err);
                     if let Some(order) = fresh {
-                        show_order(detail, order);
+                        show_order(detail, Ok(order));
                     }
                     error.set(Some(message));
                 }
@@ -512,12 +530,47 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
     }
 }
 
-fn show_order(detail: Load<(Context, Order)>, order: Order) {
-    detail.state.update(|state| {
-        if let Some(Ok((_, current))) = state {
-            *current = order;
-        }
-    });
+/// Shows a newer order, or the load error when it could not be read.
+pub fn show_order(detail: Load<(Context, Order)>, order: Result<Order, ClientError>) {
+    let context = detail
+        .state
+        .try_with_untracked(|s| match s {
+            Some(Ok((context, _))) => Some(context.clone()),
+            _ => None,
+        })
+        .flatten();
+    if let Some(context) = context {
+        detail.replace(order.map(|order| (context, order)));
+    }
+}
+
+/// Reads an order after a change, trying once more when the first read fails.
+pub async fn reread_order(api: &StoreClient, id: &str) -> Result<Order, ClientError> {
+    let path = format!("/orders/{id}");
+    match api.get::<Order>(&path).await {
+        Ok(order) => Ok(order),
+        Err(_) => api.get::<Order>(&path).await,
+    }
+}
+
+/// Reloads the order and `lists` while `busy` holds every control on the page,
+/// so no newer write or typed input can be lost when the answers arrive.
+pub async fn resync(
+    api: &StoreClient,
+    id: &str,
+    busy: RwSignal<bool>,
+    detail: Load<(Context, Order)>,
+    lists: impl Future<Output = impl FnOnce()>,
+) {
+    busy.set(true);
+    let show = lists.await;
+    let order = reread_order(api, id).await;
+    if busy.is_disposed() {
+        return;
+    }
+    busy.set(false);
+    show();
+    show_order(detail, order);
 }
 
 /// Why the kernel refused to cancel an order, judged from its current state.
@@ -1022,7 +1075,10 @@ impl Shipping {
                 Err(err) => stale(err),
             };
             let fresh = if refresh {
-                Some(api.get::<Order>(&format!("/orders/{order}")).await)
+                let now = reread_order(&api, &order).await;
+                let list =
+                    api::list::<Fulfillment>(&api, &format!("/orders/{order}/fulfillments")).await;
+                Some((now, list))
             } else {
                 None
             };
@@ -1041,13 +1097,10 @@ impl Shipping {
                     _ => self.error.set(Some(fulfillment_error(&err, banner, &[]))),
                 },
             }
-            if let Some(fresh) = fresh {
+            if let Some((fresh, list)) = fresh {
                 self.panel.set(None);
-                self.list.reload();
-                match fresh {
-                    Ok(order) => show_order(self.detail, order),
-                    Err(_) => self.detail.reload(),
-                }
+                self.list.replace(list);
+                show_order(self.detail, fresh);
             }
         });
     }
@@ -1238,15 +1291,23 @@ impl Shipping {
             id.with_value(|id| list.iter().find(|f| f.id == *id && f.open()).cloned())
         };
         Effect::new(move |_| {
-            let gone = fresh.state.with(|s| match s {
-                Some(Ok(list)) if find(list).is_none() => Some(list.clone()),
-                _ => None,
-            });
-            if let Some(list) = gone {
+            let gone = fresh
+                .state
+                .with(|s| matches!(s, Some(Ok(list)) if find(list).is_none()));
+            if gone && !self.busy.get() {
                 self.panel.set(None);
-                self.error.set(Some(t("error.fulfillment_changed").into()));
-                self.list.state.set(Some(Ok(list)));
-                self.detail.reload();
+                let (api, order) = (self.api.get_value(), self.order.get_value());
+                spawn_write(async move {
+                    let path = format!("/orders/{}/fulfillments", encode(&order));
+                    let lists = async {
+                        let list = api::list::<Fulfillment>(&api, &path).await;
+                        move || {
+                            self.error.set(Some(t("error.fulfillment_changed").into()));
+                            self.list.replace(list);
+                        }
+                    };
+                    resync(&api, &order, self.busy, self.detail, lists).await;
+                });
             }
         });
         let busy = self.busy;
@@ -1715,8 +1776,14 @@ impl Billing {
         let call = action.call(&order, &payment, amount);
         spawn_write(async move {
             let result = self.retries.send::<Settled>(&api, call).await;
-            let fresh = api.get::<Order>(&format!("/orders/{order}")).await;
+            let fresh = reread_order(&api, &order).await;
             let now = api::list::<Payment>(&api, &format!("/orders/{order}/payments")).await;
+            let refunded = match self.refunds {
+                Some(_) => {
+                    Some(api::list::<Refund>(&api, &format!("/orders/{order}/refunds")).await)
+                }
+                None => None,
+            };
             if self.busy.is_disposed() {
                 return;
             }
@@ -1742,18 +1809,15 @@ impl Billing {
                 }
             }
             if keep {
-                self.balance.state.set(Some(now.clone()));
+                self.balance.replace(now.clone());
             } else {
                 self.panel.set(None);
             }
-            self.list.state.set(Some(now));
-            if let Some(refunds) = self.refunds {
-                refunds.reload();
+            self.list.replace(now);
+            if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
+                refunds.replace(refunded);
             }
-            match fresh {
-                Ok(order) => show_order(self.detail, order),
-                Err(_) => self.detail.reload(),
-            }
+            show_order(self.detail, fresh);
         });
     }
 
@@ -1929,14 +1993,33 @@ impl Billing {
                 Some(Ok(list)) if find(list).is_none() => Some(list.clone()),
                 _ => None,
             });
-            if let Some(list) = gone {
-                self.panel.set(None);
-                self.error.set(Some(t("error.payment_changed").into()));
-                self.list.state.set(Some(Ok(list)));
-                self.detail.reload();
-                if let Some(refunds) = self.refunds {
-                    refunds.reload();
+            if gone.is_some() {
+                if self.busy.get() {
+                    return;
                 }
+                self.panel.set(None);
+                if let Some((_, _, panel)) = self.others {
+                    panel.set(None);
+                }
+                let (api, order) = (self.api.get_value(), self.order.get_value());
+                spawn_write(async move {
+                    let path = |list: &str| format!("/orders/{}/{list}", encode(&order));
+                    let lists = async {
+                        let now = api::list::<Payment>(&api, &path("payments")).await;
+                        let refunded = match self.refunds {
+                            Some(_) => Some(api::list::<Refund>(&api, &path("refunds")).await),
+                            None => None,
+                        };
+                        move || {
+                            self.error.set(Some(t("error.payment_changed").into()));
+                            self.list.replace(now);
+                            if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
+                                refunds.replace(refunded);
+                            }
+                        }
+                    };
+                    resync(&api, &order, self.busy, self.detail, lists).await;
+                });
             } else if self
                 .balance
                 .state
