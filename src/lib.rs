@@ -40,6 +40,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Delivery, settings_delivery::delivery_page)
         .page(Route::DeliveryMethod, settings_delivery::method_page)
         .page(Route::Webhooks, settings_webhooks::webhooks_page)
+        .page(Route::Webhook, settings_webhooks::webhook_page)
 }
 
 pub fn mount() {

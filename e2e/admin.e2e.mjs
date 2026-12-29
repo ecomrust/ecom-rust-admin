@@ -1,8 +1,9 @@
 // Drives the built admin portal in headless Chrome against a live ecom kernel.
 // Usage: ECOM_BIN=/path/to/ecom node e2e/admin.e2e.mjs
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
@@ -563,6 +564,7 @@ async function run() {
   await payments({ store, base, orders: shipped });
   await paymentMethods({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
+  await webhooks({ store, base });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -2009,4 +2011,322 @@ async function pricing({ store, base, shopper, variant, method, productPath }) {
   await page.click("Back to settings");
   await page.click("Taxes", "main");
   await page.see("No tax rates yet");
+}
+
+// A receiver on this machine that records each webhook it gets.
+async function receiver() {
+  const got = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      got.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+      res.writeHead(204).end();
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const close = () => new Promise((done) => {
+    server.closeAllConnections();
+    server.close(done);
+  });
+  return { url: `http://127.0.0.1:${server.address().port}`, got, close };
+}
+
+async function webhooks({ store, base }) {
+  const hook = await receiver();
+  try {
+    await webhookFlows({ store, base, hook });
+  } finally {
+    await hook.close();
+  }
+}
+
+async function webhookFlows({ store, base, hook }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/settings/webhooks`;
+  const endpoints = async () => (await api("GET", "/admin/webhook_endpoints", staff)).data;
+  const invalid = (selector) => until(`${selector} error`, () => page.exists(`${selector}[aria-invalid="true"]`));
+  const create = () => page.click("Create webhook", 'form[aria-label="Create webhook"]');
+  const confirm = async (label, message) => {
+    await page.click(label);
+    await page.see(message);
+    await page.click(label, "dialog[open]");
+  };
+  const refuse = (verb, suffix, status, code, fields) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused", ...(fields && { fields }) } } }
+    : null));
+  const secret = () => page.eval(() => document.querySelector("#webhook-secret")?.innerText);
+  const stored = (value) => page.eval((value) => [localStorage, sessionStorage].some((s) => Object.keys(s).some((k) => s.getItem(k).includes(value)))
+    || location.href.includes(value) || JSON.stringify(history.state ?? "").includes(value), value);
+  const copySecret = async (value) => {
+    await page.eval(() => {
+      const write = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = (text) => ((window.copied = text), write(text).catch(() => {}));
+    });
+    await page.click("Copy secret");
+    await page.see("Copied");
+    assert.equal(await page.eval(() => window.copied), value);
+  };
+  const signed = (hit, key) => {
+    const stamp = hit.headers["x-ecom-webhook-timestamp"];
+    assert.equal(hit.headers["x-ecom-webhook-signature"], createHmac("sha256", key).update(`${stamp}.${hit.body}`).digest("hex"));
+  };
+  const deliveries = 'section[aria-label="Deliveries"]';
+  const rows = () => page.eval((scope) => [...document.querySelectorAll(`${scope} tbody tr`)].map((r) => r.innerText), deliveries);
+  const settledRow = (count) => until("delivered event", async () => {
+    const shown = await rows();
+    if (shown.length === count && shown[0].includes("succeeded")) return shown;
+    await page.click("Refresh deliveries", deliveries);
+    return null;
+  });
+  const saveError = "Could not save this webhook. Fix the highlighted fields and save again.";
+  const once = "Copy this signing secret now. It will not be shown again.";
+
+  step("webhook list and create");
+  await page.goto(`${base}/settings`);
+  await page.see("Developer");
+  await checkLayouts("settings-developer");
+  await page.click("Webhooks", "main");
+  await page.see("No webhooks yet");
+  await page.see("Create a webhook to send signed store events to another service.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("webhooks-empty", { mobile: true });
+  await page.click("Create webhook");
+  await page.see("Enter the HTTPS address that will receive events.");
+  assert.equal(await accents(), 1);
+  await create();
+  await page.see(saveError);
+  await invalid("#webhook-url");
+  await page.fill("#webhook-url", "https://10.0.0.1/hook");
+  await create();
+  await until("blocked address", () => page.requests.some((r) => r.method === "POST" && r.url.endsWith("/webhook_endpoints")));
+  await until("create settled", async () => (await page.disabled("Create webhook")) === false);
+  await page.see("Enter a public HTTPS address.");
+  await invalid("#webhook-url");
+  await checkLayouts("webhook-form-error", { mobile: true });
+  await page.fill("#webhook-name", "Warehouse");
+  await page.fill("#webhook-url", `${hook.url}/warehouse`);
+  await page.click("Orders (order.*)");
+  await page.click("Fulfillments (fulfillment.*)");
+  await refuse("POST", "/webhook_endpoints", 422, "invalid_subscription", { subscriptions: ["contains an invalid event"] });
+  await create();
+  await page.see("One of the events is not valid. Choose events from the list.");
+  await invalid("#webhook-events");
+  await page.intercepting(null);
+  let open;
+  const gate = new Promise((done) => (open = done));
+  await page.rewriting(async (req) => {
+    if (req.method === "POST" && req.url.endsWith("/webhook_endpoints")) await gate;
+    return null;
+  });
+  await create();
+  await page.see("Creating webhook");
+  await page.see("Loading event types");
+  open();
+  await page.see(once);
+  await page.rewriting(null);
+  await page.see("Webhook saved.");
+  const first = await secret();
+  assert.match(first, /^whsec_/);
+  assert.equal(await stored(first), false);
+  await copySecret(first);
+  await page.see("Warehouse");
+  assert.equal(await page.path(), `/admin/${store}/settings/webhooks`);
+  await checkLayouts("webhook-secret", { desktop: true, mobile: true });
+  const [made] = await endpoints();
+  assert.deepEqual(made.subscriptions, ["order.*", "fulfillment.*"]);
+  await page.click("Hide secret");
+  await page.gone(first);
+  await page.click("Create webhook", "header");
+  await page.fill("#webhook-url", `${hook.url}/warehouse`);
+  await create();
+  await page.see("Another webhook already uses this address.");
+  await page.fill("#webhook-url", `${hook.url}/everything`);
+  await create();
+  await page.see(once);
+  const other = (await endpoints()).find((e) => e.url.endsWith("/everything"));
+  assert.deepEqual([other.name, other.subscriptions], [null, []]);
+  await page.reload();
+  await page.see("Unnamed webhook");
+  assert.ok(!(await page.text()).includes("whsec_"));
+  await checkLayouts("webhooks", { desktop: true });
+
+  step("webhook detail and deliveries");
+  const detail = `${url}/${made.id}`;
+  await page.click("Warehouse");
+  await page.see("No deliveries yet");
+  await page.see("Send a test event to check that the endpoint responds.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("webhook-detail-empty");
+  await page.click("Send test event");
+  await page.see("Test event queued.");
+  const [hit] = await until("test event received", () => hook.got.length && hook.got);
+  assert.equal(hit.path, "/warehouse");
+  assert.equal(hit.headers["x-ecom-webhook-event"], "webhook.test");
+  signed(hit, first);
+  // The queued delivery's outcome shows without a manual refresh.
+  const [row] = await until("delivered event", async () => {
+    const shown = await rows();
+    return shown.length === 1 && shown[0].includes("succeeded") && shown;
+  });
+  assert.ok(row.includes("webhook.test") && row.includes("204"));
+  assert.equal(await page.disabled("Redeliver event"), undefined);
+  await checkLayouts("webhook-detail", { desktop: true, mobile: true });
+
+  const list = async () => (await api("GET", `/admin/webhook_endpoints/${made.id}/deliveries`, staff)).data;
+  const [sent] = await list();
+  // A real failure takes five attempts, so the list shows this delivery as failed.
+  await page.rewriting((req, body) => (req.method === "GET" && new URL(req.url).pathname.endsWith(`/webhook_endpoints/${made.id}/deliveries`)
+    ? { ...body, data: body.data.map((d) => (d.id === sent.id ? { ...d, status: "failed", response_code: 500, attempts: 5 } : d)) }
+    : null));
+  await page.click("Refresh deliveries");
+  await page.see("Redeliver event");
+  await checkLayouts("webhook-failed", { mobile: true });
+  await refuse("POST", "/redeliver", 500, "internal_error");
+  await page.click("Redeliver event");
+  await page.see("Could not redeliver this event. Retry, or refresh the deliveries.");
+  await page.intercepting(null);
+  await page.rewriting((req, body) => (req.method === "GET" && new URL(req.url).pathname.endsWith(`/webhook_endpoints/${made.id}/deliveries`)
+    ? { ...body, data: body.data.map((d) => (d.id === sent.id ? { ...d, status: "failed", response_code: 500, attempts: 5 } : d)) }
+    : null));
+  await page.reload();
+  await page.click("Redeliver event");
+  await page.see("Event queued again.");
+  await page.rewriting(null);
+  await settledRow(2);
+  assert.equal((await list())[0].redelivery_of_id, sent.id);
+  await until("redelivery received", () => hook.got.length === 2);
+
+  step("edit, rotate, disable, and enable webhook");
+  await page.click("Edit webhook");
+  await until("webhook editor", async () => (await page.value("#webhook-name")) === "Warehouse");
+  assert.equal(await accents(), 1);
+  await page.fill("#webhook-url", "https://10.0.0.1/hook");
+  await page.click("Save webhook");
+  await page.see("Enter a public HTTPS address.");
+  await page.click("Close form");
+  await page.click("Edit webhook");
+  await until("webhook editor reset", async () => (await page.value("#webhook-url")) === `${hook.url}/warehouse`);
+  await page.fill("#webhook-name", "Warehouse sync");
+  await page.click("Payments (payment.*)");
+  await checkLayouts("webhook-edit");
+  await page.click("Save webhook");
+  await page.see("Webhook saved.");
+  assert.equal(await page.exists("#webhook-name"), false);
+  const edited = await api("GET", `/admin/webhook_endpoints/${made.id}`, staff);
+  assert.deepEqual([edited.name, edited.subscriptions], ["Warehouse sync", ["order.*", "payment.*", "fulfillment.*"]]);
+
+  const rotate = "The current secret stops working immediately, and your receiver must use the new one.";
+  await page.click("Rotate secret");
+  await page.see(rotate);
+  await page.click("Keep secret", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  assert.equal(await secret(), undefined);
+  await confirm("Rotate secret", rotate);
+  await page.see("Signing secret rotated.");
+  const second = await secret();
+  assert.match(second, /^whsec_/);
+  assert.notEqual(second, first);
+  assert.equal(await stored(second), false);
+  await copySecret(second);
+  await checkLayouts("webhook-rotated", { mobile: true });
+  await page.click("Send test event");
+  await page.see("Test event queued.");
+  await until("rotated event received", () => hook.got.length === 3);
+  signed(hook.got[2], second);
+  await settledRow(3);
+  await page.click("Hide secret");
+  await page.gone(second);
+
+  await api("POST", `/admin/webhook_endpoints/${made.id}/disable`, staff, {});
+  await page.click("Send test event");
+  await page.see("Turn this webhook on first.");
+  await page.see("This webhook is turned off and sends no events");
+  await page.see("Turn it on to start delivering.");
+  await checkLayouts("webhook-off", { desktop: true, mobile: true });
+  await page.click("Enable webhook");
+  await page.see("Webhook enabled.");
+  await page.gone("This webhook is turned off and sends no events");
+  const off = "New events will stop being sent to this endpoint.";
+  await page.click("Disable webhook");
+  await page.see(off);
+  await page.click("Keep webhook on", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  assert.equal((await api("GET", `/admin/webhook_endpoints/${made.id}`, staff)).status, "active");
+  await confirm("Disable webhook", off);
+  await page.see("Webhook disabled.");
+  await page.see("This webhook is turned off and sends no events");
+  await page.click("Enable webhook");
+  await page.see("Webhook enabled.");
+  await refuse("POST", "/rotate_secret", 403, "access_denied");
+  await confirm("Rotate secret", rotate);
+  await page.see("You need permission to read every event this webhook sends.");
+  await page.intercepting(null);
+
+  step("webhook permissions and errors");
+  await as(["read_webhooks"]);
+  await page.goto(`${base}/settings`);
+  await page.see("Developer");
+  await page.goto(`${url}?new`);
+  await page.see("Warehouse sync");
+  assert.ok(!(await page.text()).includes("Create webhook"));
+  await page.click("Warehouse sync");
+  await until("read-only webhook", () => page.exists('section[aria-label="Webhook"] dl'));
+  await page.see("webhook.test");
+  const readOnly = await page.text();
+  for (const label of ["Send test event", "Edit webhook", "Disable webhook", "Rotate secret", "Delete webhook", "Redeliver event"]) {
+    assert.ok(!readOnly.includes(label), label);
+  }
+  await checkLayouts("webhook-read-only");
+  await as(["read_products"]);
+  page.requests.length = 0;
+  await page.goto(url);
+  await until("signed in", () => page.requests.some((r) => r.url.endsWith("/me")));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/webhook_endpoints")), false);
+  await page.rewriting((req, body) => {
+    const path = new URL(req.url).pathname;
+    const long = "x".repeat(200);
+    if (path.endsWith("/webhook_endpoints")) return { ...body, data: body.data.map((e) => ({ ...e, name: long, url: `https://${long}.example/${long}` })) };
+    if (path.endsWith(`/webhook_endpoints/${made.id}`)) return { ...body, name: long, url: `https://${long}.example/${long}` };
+    return null;
+  });
+  await page.goto(url);
+  await page.see("x".repeat(200));
+  await checkLayouts("webhooks-long");
+  await page.goto(detail);
+  await page.see("x".repeat(200));
+  await checkLayouts("webhook-long");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/webhook_endpoints") && !req.url.includes("cursor=")
+    ? { ...body, meta: { next_cursor: made.id, has_more: true } }
+    : null));
+  await page.goto(url);
+  await page.click("Next page");
+  await page.click("First page");
+  await page.see("Warehouse sync");
+  await page.rewriting(null);
+  await loadFails("/webhook_endpoints", url, "Could not load webhooks. Retry, or sign in again if your session expired.");
+  await loadFails(`/webhook_endpoints/${made.id}`, detail, "Could not load this webhook. Retry, or return to webhooks.");
+  await loadFails(`/webhook_endpoints/${made.id}/deliveries`, detail, "Could not load deliveries. Retry to view them.");
+  await page.goto(`${url}/00000000-0000-7000-8000-000000000000`);
+  await page.see("This page does not exist.");
+
+  step("delete webhook");
+  await page.goto(detail);
+  const gone = "This deletes the webhook and cancels its unfinished deliveries.";
+  await refuse("DELETE", `/webhook_endpoints/${made.id}`, 500, "internal_error");
+  await confirm("Delete webhook", gone);
+  await page.see("Could not delete this webhook.");
+  await page.intercepting(null);
+  await confirm("Delete webhook", gone);
+  await page.see("Webhook deleted.");
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
+  await page.gone("Warehouse sync");
+  await page.click("Unnamed webhook");
+  await page.see("All events");
+  await confirm("Delete webhook", gone);
+  await page.see("No webhooks yet");
+  assert.deepEqual(await endpoints(), []);
+  await page.click("Back to settings");
+  await until("settings", async () => (await page.path()).endsWith("/settings"));
 }
