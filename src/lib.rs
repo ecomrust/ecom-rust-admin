@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod catalog;
+pub mod customers;
 pub mod editor;
 pub mod inventory;
 pub mod locale;
@@ -32,6 +33,8 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Inventory, inventory::inventory_page)
         .page(Route::Transfers, transfers::transfers_page)
         .page(Route::Transfer, transfers::transfer_page)
+        .page(Route::Customers, customers::customers_page)
+        .page(Route::Customer, customers::customer_page)
         .page(Route::Promotions, promotions::promotions_page)
         .page(Route::Promotion, promotions::promotion_page)
         .page(Route::Settings, settings_delivery::settings_page)
