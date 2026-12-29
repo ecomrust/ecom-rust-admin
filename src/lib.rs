@@ -7,6 +7,7 @@ pub mod locale;
 pub mod orders;
 pub mod product_form;
 pub mod products;
+pub mod promotions;
 pub mod settings_delivery;
 pub mod settings_payments;
 pub mod transfers;
@@ -29,6 +30,8 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Inventory, inventory::inventory_page)
         .page(Route::Transfers, transfers::transfers_page)
         .page(Route::Transfer, transfers::transfer_page)
+        .page(Route::Promotions, promotions::promotions_page)
+        .page(Route::Promotion, promotions::promotion_page)
         .page(Route::Settings, settings_delivery::settings_page)
         .page(Route::PaymentMethods, settings_payments::payments_page)
         .page(Route::Delivery, settings_delivery::delivery_page)
