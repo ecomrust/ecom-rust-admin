@@ -3,6 +3,7 @@ pub mod auth;
 pub mod catalog;
 pub mod editor;
 pub mod locale;
+pub mod orders;
 pub mod product_form;
 pub mod products;
 pub mod ui;
@@ -19,6 +20,8 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Product, editor::editor_page)
         .page(Route::Categories, catalog::categories_page)
         .page(Route::Options, catalog::options_page)
+        .page(Route::Orders, orders::orders_page)
+        .page(Route::Order, orders::order_page)
 }
 
 pub fn mount() {

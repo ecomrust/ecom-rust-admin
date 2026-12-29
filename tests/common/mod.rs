@@ -25,17 +25,33 @@ impl Transport for Fake {
             request.url.strip_prefix(API_BASE).unwrap()
         );
         self.calls.borrow_mut().push(request);
-        let reply = self
-            .replies
-            .borrow_mut()
-            .get_mut(&key)
+        let scoped = format!(
+            "{} @{}",
+            key,
+            self.calls
+                .borrow()
+                .last()
+                .unwrap()
+                .header("X-Ecom-Store-Id")
+                .unwrap_or("")
+        );
+        let mut replies = self.replies.borrow_mut();
+        let lookup = if replies.contains_key(&scoped) {
+            scoped
+        } else {
+            key.clone()
+        };
+        let reply = replies
+            .get_mut(&lookup)
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| panic!("unexpected {key}"));
+        drop(replies);
         async move { Ok(reply) }.boxed_local()
     }
 }
 
 impl Fake {
+    /// Queue a reply for `"METHOD /path"`, or `"METHOD /path @store"` for one store.
     pub fn reply(&self, key: &str, status: u16, body: Value) {
         let body = if status == 204 {
             Vec::new()
