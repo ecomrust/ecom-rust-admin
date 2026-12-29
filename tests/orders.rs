@@ -5,9 +5,10 @@ use ecom_dashboard_core::{Permissions, navigation};
 use ecom_rust_admin::api::{Context, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
-    FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, TrackingForm, cancel,
-    cancel_refusal, fulfillment_error, fulfillment_summary, fulfillments, open_panel, order_rows,
-    orders, payment_list, payment_notice, payments, stale,
+    AmountForm, FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, PaymentAction,
+    TrackingForm, amount_like, cancel, cancel_refusal, fulfillment_error, fulfillment_summary,
+    fulfillments, open_panel, order_rows, orders, payment_error, payment_list, payment_notice,
+    payments, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -344,4 +345,98 @@ fn reopening_an_open_fulfillment_form_keeps_it() {
         assert!(open_panel(panel, FulfillmentPanel::Track("f1".into())));
         assert!(open_panel(panel, fulfill()));
     });
+}
+
+fn flagged(status: &str, capture: bool, void: bool) -> Payment {
+    let mut value = payment(status, false);
+    value["can_capture"] = json!(capture);
+    value["can_void"] = json!(void);
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn payment_actions_follow_kernel_flags_and_permissions() {
+    use PaymentAction::{Capture, Void};
+    let writer = perms(&["read_payments", "write_payments"]);
+    assert_eq!(
+        flagged("pending", true, true).actions(&writer),
+        [Capture, Void]
+    );
+    assert_eq!(flagged("completed", false, true).actions(&writer), [Void]);
+    assert!(
+        flagged("processing", false, false)
+            .actions(&writer)
+            .is_empty()
+    );
+    // An abandoned claim still reads processing while the kernel allows a new one.
+    assert_eq!(
+        flagged("processing", true, false).actions(&writer),
+        [Capture]
+    );
+    assert!(
+        flagged("pending", true, true)
+            .actions(&perms(&["read_payments"]))
+            .is_empty()
+    );
+    let mut unknown = flagged("processing", true, true);
+    unknown.outcome_unknown = true;
+    assert!(unknown.actions(&writer).is_empty());
+
+    let call = Void.call("a", "pay1", "");
+    assert_eq!(
+        (call.path.as_str(), call.body),
+        ("/orders/a/payments/pay1/void", None)
+    );
+    assert_eq!(
+        Capture.outcome("completed", false),
+        ("Payment captured.", false)
+    );
+    assert_eq!(
+        Capture.outcome("processing", false),
+        (t("payment.requested"), false)
+    );
+    assert_eq!(Void.outcome("void", false), ("Payment voided.", false));
+    assert!(Void.outcome("pending", false).1);
+}
+
+#[test]
+fn capture_defaults_to_the_full_amount() {
+    Owner::new().with(|| {
+        let pay = flagged("pending", true, true);
+        let form = AmountForm::new();
+        form.reset(PaymentAction::Capture, &pay);
+        assert_eq!(form.amount.get_untracked(), "52.50");
+        form.amount.set(" 052.5 ".into());
+        let amount = form.check(PaymentAction::Capture, &pay).unwrap();
+        assert_eq!(amount, "52.50");
+        let call = PaymentAction::Capture.call("a", "pay1", &amount);
+        assert_eq!(call.path, "/orders/a/payments/pay1/capture");
+        assert_eq!(call.body.unwrap(), json!({ "amount": "52.50" }));
+        assert_eq!(
+            PaymentAction::Capture.confirmation(&pay, &amount),
+            "USD 52.50 will be collected through Pay later."
+        );
+        for (typed, key) in [
+            ("10", "payment.capture_full"),
+            ("0.00", "payment.amount_invalid"),
+            ("-1", "payment.amount_invalid"),
+            ("52.501", "payment.amount_invalid"),
+        ] {
+            form.amount.set(typed.into());
+            assert_eq!(form.check(PaymentAction::Capture, &pay), None);
+            assert_eq!(form.errors.get_untracked()["amount"], t(key));
+        }
+    });
+    assert_eq!(amount_like("1200", "900").as_deref(), Some("1200"));
+    assert_eq!(amount_like("1.5", "900"), None);
+    assert_eq!(amount_like("0.5", "9.000").as_deref(), Some("0.500"));
+
+    let (fake, client) = signed_in();
+    fake.reply(
+        "POST /orders/a/cancel",
+        409,
+        json!({ "error": { "code": "provider_outcome_unknown", "message": "no" } }),
+    );
+    let err = block_on(cancel(&client.store("s1"), "a")).unwrap_err();
+    assert_eq!(payment_error(&err, "banner", &[]), t("payment.unknown"));
 }

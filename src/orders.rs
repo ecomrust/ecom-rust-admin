@@ -1,13 +1,14 @@
 use crate::ui::spawn_write;
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
-use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table, TextField};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table, TextField, format_money};
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{self, Call, Context, encode, optional};
-use crate::inventory::{invalid, saved, variant_label, whole};
+use crate::inventory::{focus_later, invalid, saved, variant_label, whole};
 use crate::locale::{items, t};
+use crate::product_form::is_price;
 use crate::products::{load_with, tenant};
 use crate::settings_delivery::type_label;
 use crate::ui::{
@@ -52,12 +53,17 @@ pub struct Line {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Payment {
+    pub id: String,
     pub status: String,
     pub amount: String,
     pub currency: String,
     #[serde(default)]
     pub outcome_unknown: bool,
     pub payment_method: Method,
+    #[serde(default)]
+    pub can_capture: bool,
+    #[serde(default)]
+    pub can_void: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -113,6 +119,25 @@ impl Payment {
         } else {
             self.status.clone()
         }
+    }
+
+    /// The actions the kernel allows on this payment that the caller may take.
+    pub fn actions(&self, permissions: &Permissions) -> Vec<PaymentAction> {
+        if self.outcome_unknown {
+            return Vec::new();
+        }
+        let writer = permissions.can("write_payments");
+        [
+            (PaymentAction::Capture, writer && self.can_capture),
+            (PaymentAction::Void, writer && self.can_void),
+        ]
+        .into_iter()
+        .filter_map(|(action, allowed)| allowed.then_some(action))
+        .collect()
+    }
+
+    fn money(&self, amount: &str) -> String {
+        format_money(amount, &self.currency)
     }
 }
 
@@ -243,6 +268,21 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let api = StoredValue::new(tenant.api.clone());
     let order_id = StoredValue::new(id.clone());
+    let mut billing = paid.map(|list| Billing {
+        api,
+        order: order_id,
+        detail,
+        list,
+        permissions: StoredValue::new(tenant.permissions.clone()),
+        busy,
+        doing: RwSignal::new(None),
+        panel: RwSignal::new(None),
+        form: AmountForm::new(),
+        order_error: error,
+        error: RwSignal::new(None),
+        notice: RwSignal::new(None),
+        others: None,
+    });
     let shipping = tenant.permissions.can("read_fulfillments").then(|| {
         let permissions = tenant.permissions.clone();
         let writable = permissions.can("write_fulfillments");
@@ -267,8 +307,13 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             order_error: error,
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
+            billing,
         }
     });
+    if let (Some(billing), Some(shipping)) = (billing.as_mut(), shipping) {
+        billing.others = Some((shipping.error, shipping.notice));
+    }
+    let billing = billing;
     let back = tenant.href("orders");
     let permissions = tenant.permissions.clone();
     let on_cancel = Callback::new(move |()| {
@@ -280,6 +325,9 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         if let Some(shipping) = shipping {
             shipping.error.set(None);
             shipping.notice.set(None);
+        }
+        if let Some(billing) = billing {
+            billing.clear();
         }
         let (api, id) = (api.get_value(), order_id.get_value());
         spawn_write(async move {
@@ -306,8 +354,9 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             match result {
                 Ok(order) => {
                     show_order(detail, order);
-                    if let Some(paid) = paid {
-                        paid.reload();
+                    if let Some(billing) = billing {
+                        billing.panel.set(None);
+                        billing.list.reload();
                     }
                 }
                 Err(err) if refused => {
@@ -396,14 +445,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                                 <div class="sum"><dt>{t("order.total")}</dt><dd>{money(order.total.clone())}</dd></div>
                             </dl>
                         </Card>
-                        {paid.map(|paid| {
-                            let status = order.payment_status.clone();
-                            view! {
-                                <Card title=t("payment.title")>
-                                    {paid.view(None, move |list: Vec<Payment>| payment_list(list, &status, unsettled))}
-                                </Card>
-                            }
-                        })}
+                        {billing.map(|billing| billing.card(order.payment_status.clone(), unsettled))}
                     </div>
                 }
             })}
@@ -438,6 +480,15 @@ pub fn cancel_refusal(now: Option<&Order>, err: &ClientError) -> String {
 }
 
 pub fn payment_list(list: Vec<Payment>, status: &str, unsettled: Option<&'static str>) -> AnyView {
+    payments_with(list, status, unsettled, |_| ().into_any())
+}
+
+fn payments_with(
+    list: Vec<Payment>,
+    status: &str,
+    unsettled: Option<&'static str>,
+    actions: impl Fn(&Payment) -> AnyView,
+) -> AnyView {
     if list.is_empty() {
         return view! {
             <p><Badge status=status.to_owned()/></p>
@@ -452,6 +503,7 @@ pub fn payment_list(list: Vec<Payment>, status: &str, unsettled: Option<&'static
             let notice = payment_notice(&state);
             let method = payment.method();
             let offline = method == t("payment.pay_later") && state == "pending";
+            let actions = actions(&payment);
             view! {
                 <div class="stack tight">
                     <div class="spread">
@@ -461,6 +513,7 @@ pub fn payment_list(list: Vec<Payment>, status: &str, unsettled: Option<&'static
                     <p><Badge status=state/></p>
                     {offline.then(|| view! { <p class="eu-label">{t("payment.awaiting")}</p> })}
                     {notice.map(|notice| view! { <p class="banner" role="status">{notice}</p> })}
+                    {actions}
                 </div>
             }
         })
@@ -873,6 +926,7 @@ struct Shipping {
     order_error: RwSignal<Option<String>>,
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
+    billing: Option<Billing>,
 }
 
 impl Shipping {
@@ -905,6 +959,9 @@ impl Shipping {
         self.busy.set(true);
         self.doing.set(Some(call.path.clone()));
         self.order_error.set(None);
+        if let Some(billing) = self.billing {
+            billing.clear();
+        }
         self.error.set(None);
         self.notice.set(None);
         let (api, order) = (self.api.get_value(), self.order.get_value());
@@ -1251,6 +1308,433 @@ impl Shipping {
                     </Button>
                 </div>
             </form>
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentAction {
+    Capture,
+    Void,
+}
+
+impl PaymentAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capture => t("payment.capture"),
+            Self::Void => t("payment.void"),
+        }
+    }
+
+    fn pending(self) -> &'static str {
+        match self {
+            Self::Capture => t("payment.capturing"),
+            Self::Void => t("payment.voiding"),
+        }
+    }
+
+    fn failure(self) -> &'static str {
+        match self {
+            Self::Capture => t("payment.capture_error"),
+            Self::Void => t("payment.void_error"),
+        }
+    }
+
+    pub fn confirmation(self, payment: &Payment, amount: &str) -> String {
+        match self {
+            Self::Capture => t("payment.capture_confirm")
+                .replace("{amount}", &payment.money(amount))
+                .replace("{payment method}", &payment.method()),
+            Self::Void => t("payment.void_confirm").into(),
+        }
+    }
+
+    fn dismiss(self) -> &'static str {
+        match self {
+            Self::Capture => t("payment.leave_uncaptured"),
+            Self::Void => t("payment.keep"),
+        }
+    }
+
+    pub fn call(self, order: &str, payment: &str, amount: &str) -> Call {
+        let path = |action| {
+            format!(
+                "/orders/{}/payments/{}/{action}",
+                encode(order),
+                encode(payment)
+            )
+        };
+        match self {
+            Self::Capture => Call::new("POST", path("capture"), Some(json!({ "amount": amount }))),
+            Self::Void => Call::new("POST", path("void"), None),
+        }
+    }
+
+    /// The message after the kernel answered, and whether it reports a failure.
+    pub fn outcome(self, status: &str, unknown: bool) -> (&'static str, bool) {
+        match (self, status) {
+            _ if unknown => (t("payment.unknown"), true),
+            (Self::Capture, "completed") => (t("payment.captured"), false),
+            (Self::Void, "void") => (t("payment.voided"), false),
+            (_, "processing") => (t("payment.requested"), false),
+            _ => (self.failure(), true),
+        }
+    }
+}
+
+/// Splits a decimal string into its whole and fraction digits without padding zeros.
+fn digits(value: &str) -> (&str, &str) {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    (
+        whole.trim_start_matches('0'),
+        fraction.trim_end_matches('0'),
+    )
+}
+
+fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let ((aw, af), (bw, bf)) = (digits(a), digits(b));
+    aw.len()
+        .cmp(&bw.len())
+        .then_with(|| aw.cmp(bw))
+        .then_with(|| af.cmp(bf))
+}
+
+/// A positive amount written with the decimals of `like`, a kernel amount in the same currency.
+pub fn amount_like(value: &str, like: &str) -> Option<String> {
+    let value = value.trim();
+    if !is_price(value) || is_zero(value) {
+        return None;
+    }
+    let scale = like.split_once('.').map_or(0, |(_, f)| f.len());
+    let (whole, fraction) = digits(value);
+    if fraction.len() > scale {
+        return None;
+    }
+    let whole = if whole.is_empty() { "0" } else { whole };
+    Some(match scale {
+        0 => whole.to_owned(),
+        _ => format!("{whole}.{fraction:0<scale$}"),
+    })
+}
+
+pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
+    let known = [
+        ("provider_outcome_unknown", t("payment.unknown")),
+        ("payment_in_progress", t("error.payment_in_progress")),
+        ("payment_failed", t("error.payment_failed")),
+        ("provider_unavailable", t("error.provider_unavailable")),
+        ("capture_exceeds_payment_amount", t("payment.capture_full")),
+        ("partial_capture_unsupported", t("payment.capture_full")),
+        ("capture_exceeds_amount_owed", t("error.capture_owed")),
+        ("payment_not_capturable", t("error.payment_changed")),
+        ("payment_not_voidable", t("error.payment_changed")),
+        ("concurrent_update", t("error.payment_changed")),
+        ("not_found", t("error.payment_changed")),
+    ];
+    known_error(err, &known, banner, shown)
+}
+
+/// The amount field of the capture form.
+#[derive(Clone, Copy)]
+pub struct AmountForm {
+    pub amount: RwSignal<String>,
+    pub errors: RwSignal<Fields>,
+    pub error: RwSignal<Option<String>>,
+}
+
+impl AmountForm {
+    pub fn new() -> Self {
+        Self {
+            amount: RwSignal::new(String::new()),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn reset(self, action: PaymentAction, payment: &Payment) {
+        self.amount.set(match action {
+            PaymentAction::Capture => payment.amount.clone(),
+            PaymentAction::Void => String::new(),
+        });
+        self.errors.set(Fields::new());
+        self.error.set(None);
+    }
+
+    /// The checked amount, or `None` after marking the field.
+    pub fn check(self, action: PaymentAction, payment: &Payment) -> Option<String> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let limit = match action {
+            PaymentAction::Capture | PaymentAction::Void => &payment.amount,
+        };
+        let checked = match amount_like(&self.amount.get_untracked(), &payment.amount) {
+            None => Err(t("payment.amount_invalid")),
+            Some(amount) if action == PaymentAction::Capture && compare(&amount, limit).is_ne() => {
+                Err(t("payment.capture_full"))
+            }
+            Some(amount) => Ok(amount),
+        };
+        checked
+            .map_err(|message| {
+                self.errors
+                    .set(Fields::from([("amount".into(), message.into())]));
+            })
+            .ok()
+    }
+}
+
+impl Default for AmountForm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Deserialize)]
+struct Settled {
+    status: String,
+    #[serde(default)]
+    outcome_unknown: bool,
+}
+
+type PaymentPanel = (PaymentAction, String);
+
+#[derive(Clone, Copy)]
+struct Billing {
+    api: StoredValue<StoreClient>,
+    order: StoredValue<String>,
+    detail: Load<(Context, Order)>,
+    list: Load<Vec<Payment>>,
+    permissions: StoredValue<std::sync::Arc<Permissions>>,
+    busy: RwSignal<bool>,
+    doing: RwSignal<Option<PaymentPanel>>,
+    panel: RwSignal<Option<PaymentPanel>>,
+    form: AmountForm,
+    order_error: RwSignal<Option<String>>,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+    others: Option<(RwSignal<Option<String>>, RwSignal<Option<String>>)>,
+}
+
+impl Billing {
+    fn clear(self) {
+        self.error.set(None);
+        self.notice.set(None);
+    }
+
+    fn actions(self, payment: &Payment) -> Vec<PaymentAction> {
+        self.permissions.with_value(|p| payment.actions(p))
+    }
+
+    fn open(self, action: PaymentAction, payment: &Payment) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.clear();
+        self.form.reset(action, payment);
+        self.panel.set(Some((action, payment.id.clone())));
+        focus_later("payment-amount".into());
+    }
+
+    /// Sends one payment write and then shows the order and its payments as they now are.
+    fn send(self, action: PaymentAction, payment: String, amount: &str) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.doing.set(Some((action, payment.clone())));
+        self.order_error.set(None);
+        self.clear();
+        if let Some((error, notice)) = self.others {
+            error.set(None);
+            notice.set(None);
+        }
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        let call = action.call(&order, &payment, amount);
+        spawn_write(async move {
+            let result = call.send::<Settled>(&api).await;
+            let fresh = api.get::<Order>(&format!("/orders/{order}")).await;
+            let now = api::list::<Payment>(&api, &format!("/orders/{order}/payments")).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            self.doing.set(None);
+            let still = now.as_ref().is_ok_and(|list| {
+                list.iter()
+                    .any(|p| p.id == payment && self.actions(p).contains(&action))
+            });
+            let mut keep = false;
+            match result {
+                Ok(done) => match action.outcome(&done.status, done.outcome_unknown) {
+                    (message, true) => self.error.set(Some(message.into())),
+                    (message, false) => self.notice.set(Some(message.into())),
+                },
+                Err(err) => {
+                    let fields = field_errors(&err);
+                    if still && action != PaymentAction::Void && fields.contains_key("amount") {
+                        keep = true;
+                        self.form.errors.set(fields);
+                        self.form.error.set(Some(payment_error(
+                            &err,
+                            action.failure(),
+                            &["amount"],
+                        )));
+                    } else {
+                        self.error
+                            .set(Some(payment_error(&err, action.failure(), &[])));
+                    }
+                }
+            }
+            if !keep {
+                self.panel.set(None);
+            }
+            self.list.state.set(Some(now));
+            match fresh {
+                Ok(order) => show_order(self.detail, order),
+                Err(_) => self.detail.reload(),
+            }
+        });
+    }
+
+    fn card(self, status: String, unsettled: Option<&'static str>) -> impl IntoView {
+        view! {
+            <Card title=t("payment.title")>
+                <Banner message=self.error/>
+                <Banner message=self.notice tone="success"/>
+                {self.list.view(None, move |list: Vec<Payment>| {
+                    payments_with(list, &status, unsettled, |payment| self.controls(payment.clone()))
+                })}
+            </Card>
+        }
+    }
+
+    fn controls(self, payment: Payment) -> AnyView {
+        let actions = self.actions(&payment);
+        if actions.is_empty() {
+            return ().into_any();
+        }
+        let payment = StoredValue::new(payment);
+        let voiding = RwSignal::new(false);
+        (move || {
+            let p = payment.get_value();
+            if let Some((action, id)) = self.panel.get()
+                && id == p.id
+                && actions.contains(&action)
+            {
+                return self.form(action, p).into_any();
+            }
+            let busy = self.busy;
+            let buttons = actions
+                .iter()
+                .map(|&action| {
+                    let id = p.id.clone();
+                    let doing = Signal::derive(move || {
+                        self.doing
+                            .with(|d| d.as_ref().is_some_and(|(a, i)| *a == action && *i == id))
+                    });
+                    let variant = if action == PaymentAction::Void {
+                        ButtonVariant::Destructive
+                    } else {
+                        ButtonVariant::Outline
+                    };
+                    view! {
+                        <Button
+                            variant=variant
+                            disabled=busy
+                            loading=doing
+                            on_click=Callback::new(move |_| {
+                                if action == PaymentAction::Void {
+                                    voiding.set(true);
+                                } else {
+                                    payment.with_value(|p| self.open(action, p));
+                                }
+                            })
+                        >
+                            {move || if doing.get() { action.pending() } else { action.label() }}
+                        </Button>
+                    }
+                })
+                .collect_view();
+            let dialog = actions
+                .contains(&PaymentAction::Void)
+                .then(|| self.dialog(PaymentAction::Void, &p, String::new(), voiding));
+            view! {
+                <div class="actions start">{buttons}</div>
+                {dialog}
+            }
+            .into_any()
+        })
+        .into_any()
+    }
+
+    fn dialog(
+        self,
+        action: PaymentAction,
+        payment: &Payment,
+        amount: String,
+        open: RwSignal<bool>,
+    ) -> impl IntoView + use<> {
+        let message = action.confirmation(payment, &amount);
+        let id = payment.id.clone();
+        view! {
+            <ConfirmDialog
+                open=open
+                title=action.label()
+                message=message
+                confirm_label=action.label()
+                dismiss_label=action.dismiss()
+                destructive=action != PaymentAction::Capture
+                on_confirm=Callback::new(move |()| self.send(action, id.clone(), &amount))
+            />
+        }
+    }
+
+    fn form(self, action: PaymentAction, payment: Payment) -> impl IntoView {
+        let form = self.form;
+        let busy = self.busy;
+        let confirm = RwSignal::new(false);
+        let checked = RwSignal::new(String::new());
+        let label = format!("{} ({})", t("order.amount"), payment.currency);
+        let doing = Signal::derive(move || self.doing.with(Option::is_some));
+        let payment = StoredValue::new(payment);
+        view! {
+            <div class="stack divider">
+                <h3>{action.label()}</h3>
+                <form
+                    class="stack"
+                    aria-label=action.label()
+                    novalidate
+                    on:submit=move |event| {
+                        event.prevent_default();
+                        if busy.get_untracked() {
+                            return;
+                        }
+                        if let Some(amount) = payment.with_value(|p| form.check(action, p)) {
+                            checked.set(amount);
+                            confirm.set(true);
+                        }
+                    }
+                >
+                    <Banner message=form.error/>
+                    <p class="eu-label">{t("payment.capture_help")}</p>
+                    <TextField
+                        id="payment-amount"
+                        label=label
+                        value=form.amount
+                        disabled=busy
+                        error=error_for(form.errors, "amount")
+                    />
+                    <div class="actions">
+                        <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.panel.set(None))>
+                            {t("common.close_form")}
+                        </Button>
+                        <Button variant=ButtonVariant::Outline submit=true disabled=busy loading=doing>
+                            {move || if doing.get() { action.pending() } else { action.label() }}
+                        </Button>
+                    </div>
+                </form>
+                {move || payment.with_value(|p| self.dialog(action, p, checked.get(), confirm))}
+            </div>
         }
     }
 }
