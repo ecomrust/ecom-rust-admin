@@ -10,11 +10,12 @@ use serde_json::{Map, Value, json};
 use crate::api::{self, Call, Context, Page, encode, optional, page_path};
 use crate::inventory::{SEARCH, focus_later, invalid, list_action, saved};
 use crate::locale::{items, t};
+use crate::orders::{Order, order_rows};
 use crate::products::{load_with, tenant};
 use crate::transfers::take_flag;
 use crate::ui::{
-    Banner, Card, CopyButton, EmptyState, Fields, Header, LinkButton, Pager, date, error_for,
-    field_errors, known_error, spawn_write,
+    Banner, Card, Checkbox, CopyButton, EmptyState, Fields, Header, LinkButton, Load, Pager, date,
+    error_for, field_errors, known_error, spawn_write,
 };
 
 const CUSTOMERS: &str = "/customers";
@@ -504,6 +505,223 @@ pub fn delete_error(err: &ClientError) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Address {
+    pub id: String,
+    pub label: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub company: Option<String>,
+    pub address1: Option<String>,
+    pub address2: Option<String>,
+    pub city: String,
+    pub postal_code: Option<String>,
+    pub country_code: String,
+    pub state_code: Option<String>,
+    pub state_name: Option<String>,
+    pub phone: Option<String>,
+    pub is_default_billing: bool,
+    pub is_default_shipping: bool,
+}
+
+impl Address {
+    pub fn is_default(&self) -> bool {
+        self.is_default_billing && self.is_default_shipping
+    }
+
+    fn recipient(&self) -> String {
+        [text(&self.first_name), text(&self.last_name)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn title(&self) -> String {
+        self.label
+            .clone()
+            .or_else(|| self.address1.clone())
+            .unwrap_or_else(|| self.city.clone())
+    }
+
+    fn badge(&self) -> Option<&'static str> {
+        match (self.is_default_shipping, self.is_default_billing) {
+            (true, true) => Some(t("address.default")),
+            (true, false) => Some(t("address.default_shipping")),
+            (false, true) => Some(t("address.default_billing")),
+            (false, false) => None,
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let state = self.state_code.as_ref().or(self.state_name.as_ref());
+        let place = [Some(&self.city), state, self.postal_code.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        [
+            Some(self.recipient()),
+            self.company.clone(),
+            self.address1.clone(),
+            self.address2.clone(),
+            Some(place),
+            Some(self.country_code.clone()),
+            self.phone.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect()
+    }
+
+    fn values(&self) -> [&str; 9] {
+        [
+            text(&self.label),
+            text(&self.first_name),
+            text(&self.last_name),
+            text(&self.address1),
+            text(&self.address2),
+            &self.city,
+            text(&self.state_code),
+            text(&self.postal_code),
+            &self.country_code,
+        ]
+    }
+}
+
+pub fn addresses_path(customer: &str) -> String {
+    format!("{}/addresses", customer_path(customer))
+}
+
+pub fn address_path(customer: &str, id: &str) -> String {
+    format!("{}/{}", addresses_path(customer), encode(id))
+}
+
+pub fn orders_path(customer: &str) -> String {
+    format!("/orders?filter[customer_id][eq]={}", encode(customer))
+}
+
+#[derive(Clone, Copy)]
+pub struct AddressForm {
+    pub inputs: Inputs<9>,
+    pub default: RwSignal<bool>,
+    /// The kernel makes a customer's first address the default.
+    first: bool,
+    editing: StoredValue<Option<Address>>,
+}
+
+impl AddressForm {
+    pub fn new(address: Option<&Address>, first: bool) -> Self {
+        let inputs = Inputs::new([
+            Input::new("label", t("address.label"), "text", false),
+            Input::new("first_name", t("setup.first_name"), "text", true),
+            Input::new("last_name", t("setup.last_name"), "text", true),
+            Input::new("address1", t("address.address1"), "text", true),
+            Input::new("address2", t("address.address2"), "text", false),
+            Input::new("city", t("address.city"), "text", true),
+            Input::new("state_code", t("address.state"), "text", false),
+            Input::new("postal_code", t("address.postal_code"), "text", true),
+            Input::new("country_code", t("address.country"), "text", true),
+        ]);
+        if let Some(a) = address {
+            inputs.fill(&a.values());
+        }
+        Self {
+            inputs,
+            default: RwSignal::new(first || address.is_some_and(Address::is_default)),
+            first,
+            editing: StoredValue::new(address.cloned()),
+        }
+    }
+
+    pub fn call(self, customer: &str) -> Option<Call> {
+        let banner = t("address.save_error");
+        let default = self.default.get_untracked();
+        let stored = self.editing.get_value();
+        let mut body = match &stored {
+            Some(a) => self.inputs.body(Some(&a.values()), banner)?,
+            None => self.inputs.body(None, banner)?,
+        };
+        if stored.as_ref().is_none_or(|a| a.is_default() != default) {
+            body.insert("is_default_billing".into(), json!(default));
+            body.insert("is_default_shipping".into(), json!(default));
+        }
+        let Some(stored) = stored else {
+            return Some(Call::new(
+                "POST",
+                addresses_path(customer),
+                Some(Value::Object(body)),
+            ));
+        };
+        // The kernel drops the stored state when the country changes.
+        if body.contains_key("country_code") {
+            let state = self.inputs.get("state_code").get_untracked();
+            body.insert("state_code".into(), json!(optional(&state)));
+        }
+        Some(Call::new(
+            "PATCH",
+            address_path(customer, &stored.id),
+            Some(Value::Object(body)),
+        ))
+    }
+
+    pub async fn submit(
+        self,
+        api: &StoreClient,
+        customer: &str,
+    ) -> Result<bool, Option<ClientError>> {
+        let call = self.call(customer).ok_or(None)?;
+        if call.body == Some(json!({})) {
+            return Ok(false);
+        }
+        call.send::<Address>(api)
+            .await
+            .map(|_| true)
+            .map_err(|err| {
+                self.inputs.refuse(&err, t("address.save_error"));
+                Some(err)
+            })
+    }
+
+    pub fn fields(self, busy: Signal<bool>) -> impl IntoView + use<> {
+        let inputs = self.inputs;
+        let first = self.first;
+        view! {
+            <Banner message=inputs.error/>
+            <Show when=move || busy.get()>
+                <p class="eu-label" role="status">{t("address.form_loading")}</p>
+            </Show>
+            <Show when=move || inputs.blank()>
+                <p class="eu-label">{t("address.form_help")}</p>
+            </Show>
+            {inputs.list[0].view("address", busy, inputs.errors)}
+            {[1, 3, 5, 7].map(|at| inputs.pair("address", busy, at))}
+            <Checkbox
+                legend=t("address.defaults")
+                label=t("address.make_default")
+                value=self.default
+                disabled=Signal::derive(move || first || busy.get())
+            />
+            {first.then(|| view! { <p class="eu-label">{t("address.first_default")}</p> })}
+        }
+    }
+}
+
+/// A saved address as text.
+pub fn address_summary(a: &Address) -> impl IntoView + use<> {
+    view! {
+        <div class="actions start">
+            <strong class="breakable">{a.title()}</strong>
+            {a.badge().map(|b| view! { <span class="eu-badge" data-tone="success">{b}</span> })}
+        </div>
+        <div class="line">
+            {a.lines().into_iter().map(|line| view! { <span>{line}</span> }).collect_view()}
+        </div>
+    }
+}
+
 pub fn customer_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let path = customer_path(ctx.id.as_deref().unwrap_or_default());
@@ -521,83 +739,547 @@ pub fn customer_page(ctx: RouteCtx) -> impl IntoView {
         <div class="stack page">
             <a href=back class="back">{t("customers.back")}</a>
             {detail.record_as(t("customers.detail_loading"), t("customers.detail_error"), move |(context, customer): (Context, Customer)| {
-                let api = StoredValue::new(tenant.api.clone());
-                let store = tenant.api.store_id().to_owned();
-                let permissions = tenant.permissions.clone();
-                let current = RwSignal::new(customer);
-                let busy = RwSignal::new(false);
-                let notice = RwSignal::new(created.then(|| saved(t("customers.record"))));
-                let error = RwSignal::new(None::<String>);
-                let confirm = RwSignal::new(false);
-                let deletable = Memo::new(move |_| current.with(|c| c.can_delete(&permissions)));
-                let gone = StoredValue::new(store_href(&store, "customers?deleted"));
-                let on_delete = Callback::new(move |()| {
-                    if busy.get_untracked() {
-                        return;
-                    }
-                    busy.set(true);
-                    notice.set(None);
-                    error.set(None);
-                    let api = api.get_value();
-                    let path = current.with_untracked(|c| customer_path(&c.id));
-                    spawn_write(async move {
-                        let result = Call::new("DELETE", path.clone(), None).send::<Value>(&api).await;
-                        if busy.is_disposed() {
-                            return;
-                        }
-                        match result {
-                            Ok(_) => nav.with_value(|ctx| ctx.navigate(gone.get_value())),
-                            Err(err) => {
-                                if err.code() == "customer_has_orders" {
-                                    current.update(|c| c.can_be_deleted = false);
-                                }
-                                if let Ok(now) = api.get::<Customer>(&path).await {
-                                    current.try_set(now);
-                                }
-                                error.try_set(Some(delete_error(&err)));
-                                busy.try_set(false);
-                            }
-                        }
-                    });
+                let book = addresses_path(&customer.id);
+                let addresses = load_with(tenant.api.clone(), move |api| {
+                    let path = book.clone();
+                    async move { api::list::<Address>(&api, &path).await }
                 });
-                let context = StoredValue::new(context);
-                view! {
-                    <header class="page-header top" id="customer-header" tabindex="-1">
-                        <div class="stack tight">
-                            {move || {
-                                let email = current.with(|c| c.email.clone());
-                                view! {
-                                    <div class="order-number">
-                                        <h1>{email.clone()}</h1>
-                                        <CopyButton value=email label=t("customers.copy_email")/>
-                                    </div>
-                                }
-                            }}
-                        </div>
-                    </header>
-                    <Banner message=notice tone="success"/>
-                    <Banner message=error/>
-                    <Card title=t("customers.profile")>
-                        {move || current.with(|c| context.with_value(|ctx| profile(c, &ctx.timezone)))}
-                        <Show when=move || deletable.get()>
-                            <div class="actions start divider">
-                                <Button variant=ButtonVariant::Destructive disabled=busy loading=busy on_click=Callback::new(move |_| confirm.set(true))>
-                                    {t("customers.delete")}
-                                </Button>
-                            </div>
-                        </Show>
-                    </Card>
-                    <ConfirmDialog
-                        open=confirm
-                        title=t("customers.delete")
-                        message=t("customers.delete_confirm")
-                        confirm_label=t("customers.delete")
-                        dismiss_label=t("customers.keep")
-                        destructive=true
-                        on_confirm=on_delete
-                    />
+                let orders = tenant.permissions.can("read_orders").then(|| {
+                    let path = orders_path(&customer.id);
+                    load_with(tenant.api.clone(), move |api| {
+                        let path = path.clone();
+                        async move { api::list::<Order>(&api, &path).await }
+                    })
+                });
+                Detail {
+                    api: StoredValue::new(tenant.api.clone()),
+                    store: StoredValue::new(tenant.api.store_id().to_owned()),
+                    id: StoredValue::new(customer.id.clone()),
+                    nav,
+                    context: StoredValue::new(context),
+                    customer: RwSignal::new(customer),
+                    addresses,
+                    orders,
+                    busy: RwSignal::new(None),
+                    editing: RwSignal::new(false),
+                    panel: RwSignal::new(None),
+                    error: RwSignal::new(None),
+                    notice: RwSignal::new(created.then(|| saved(t("customers.record")))),
+                    book_error: RwSignal::new(None),
+                    book_notice: RwSignal::new(None),
+                    writable: can_write(&tenant.permissions),
                 }
+                .view()
             })}
         </div>
+    }
+}
+
+/// The write running on the detail page.
+#[derive(Debug, Clone, PartialEq)]
+enum Write {
+    Profile,
+    Delete,
+    Address,
+    Remove(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Panel {
+    Add,
+    Edit(String),
+}
+
+#[derive(Clone, Copy)]
+struct Detail {
+    api: StoredValue<StoreClient>,
+    store: StoredValue<String>,
+    id: StoredValue<String>,
+    nav: StoredValue<RouteCtx>,
+    context: StoredValue<Context>,
+    customer: RwSignal<Customer>,
+    addresses: Load<Vec<Address>>,
+    orders: Option<Load<Vec<Order>>>,
+    busy: RwSignal<Option<Write>>,
+    editing: RwSignal<bool>,
+    panel: RwSignal<Option<Panel>>,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+    book_error: RwSignal<Option<String>>,
+    book_notice: RwSignal<Option<String>>,
+    writable: bool,
+}
+
+impl Detail {
+    fn working(self) -> Signal<bool> {
+        Signal::derive(move || self.busy.with(Option::is_some))
+    }
+
+    fn doing(self, write: Write) -> Signal<bool> {
+        Signal::derive(move || self.busy.with(|b| b.as_ref() == Some(&write)))
+    }
+
+    fn clear(self) {
+        for banner in [self.error, self.notice, self.book_error, self.book_notice] {
+            banner.set(None);
+        }
+    }
+
+    fn start(self, write: Write) -> Option<(StoreClient, String)> {
+        if self.busy.with_untracked(Option::is_some) {
+            return None;
+        }
+        self.busy.set(Some(write));
+        self.clear();
+        Some((self.api.get_value(), self.id.get_value()))
+    }
+
+    fn save(self, form: CustomerForm) {
+        let Some((api, id)) = self.start(Write::Profile) else {
+            return;
+        };
+        spawn_write(async move {
+            let next = form.submit(&api).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            match next {
+                Some(next) => {
+                    self.customer.set(next);
+                    self.editing.set(false);
+                    self.notice.set(Some(saved(t("customers.record"))));
+                    focus_later("customer-header".into());
+                }
+                // A lost answer may still have saved the profile.
+                None if form.inputs.errors.with_untracked(Fields::is_empty) => {
+                    if let Ok(now) = api.get::<Customer>(&customer_path(&id)).await {
+                        form.editing.try_set_value(Some(now.clone()));
+                        self.customer.try_set(now);
+                    }
+                }
+                None => {}
+            }
+            self.busy.try_set(None);
+        });
+    }
+
+    fn delete(self) {
+        let Some((api, id)) = self.start(Write::Delete) else {
+            return;
+        };
+        let gone = self
+            .store
+            .with_value(|s| store_href(s, "customers?deleted"));
+        spawn_write(async move {
+            let path = customer_path(&id);
+            let result = Call::new("DELETE", path.clone(), None)
+                .send::<Value>(&api)
+                .await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            let Err(err) = result else {
+                self.nav.with_value(|ctx| ctx.navigate(gone));
+                return;
+            };
+            if err.code() == "customer_has_orders" {
+                self.customer.update(|c| c.can_be_deleted = false);
+                if let Some(orders) = self.orders {
+                    orders.replace(api::list(&api, &orders_path(&id)).await);
+                }
+            }
+            if let Ok(now) = api.get::<Customer>(&path).await {
+                self.customer.try_set(now);
+            }
+            self.error.try_set(Some(delete_error(&err)));
+            self.busy.try_set(None);
+            focus_later("customer-header".into());
+        });
+    }
+
+    async fn reread_book(self, api: &StoreClient, id: &str) {
+        let book = api::list::<Address>(api, &addresses_path(id)).await;
+        self.addresses.replace(book);
+    }
+
+    fn save_address(self, form: AddressForm) {
+        let Some((api, id)) = self.start(Write::Address) else {
+            return;
+        };
+        spawn_write(async move {
+            let result = form.submit(&api, &id).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    self.panel.set(None);
+                    self.reread_book(&api, &id).await;
+                    self.book_notice.try_set(Some(saved(t("address.record"))));
+                    focus_later("customer-addresses".into());
+                }
+                Err(Some(err)) if err.code() == "not_found" => {
+                    self.panel.set(None);
+                    self.reread_book(&api, &id).await;
+                    self.book_error.try_set(Some(t("address.gone").into()));
+                    focus_later("customer-addresses".into());
+                }
+                Err(Some(err)) if api::unsettled(&err) => {
+                    let book = api::list::<Address>(&api, &addresses_path(&id)).await;
+                    if let (Ok(book), Some(Some(before))) = (&book, form.editing.try_get_value())
+                        && let Some(now) = book.iter().find(|a| a.id == before.id)
+                    {
+                        form.editing.try_set_value(Some(now.clone()));
+                    }
+                    self.addresses.replace(book);
+                }
+                Err(_) => {}
+            }
+            self.busy.try_set(None);
+        });
+    }
+
+    fn remove_address(self, address: String) {
+        let Some((api, id)) = self.start(Write::Remove(address.clone())) else {
+            return;
+        };
+        spawn_write(async move {
+            let result = Call::new("DELETE", address_path(&id, &address), None)
+                .send::<Value>(&api)
+                .await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            if result.is_ok()
+                && self
+                    .panel
+                    .with_untracked(|p| matches!(p, Some(Panel::Edit(open)) if *open == address))
+            {
+                self.panel.set(None);
+            }
+            self.reread_book(&api, &id).await;
+            match result {
+                Ok(_) => self.book_notice.try_set(Some(t("address.deleted").into())),
+                Err(err) => self.book_error.try_set(Some(known_error(
+                    &err,
+                    &[("not_found", t("address.gone"))],
+                    t("address.delete_error"),
+                    &[],
+                ))),
+            };
+            self.busy.try_set(None);
+            focus_later("customer-addresses".into());
+        });
+    }
+
+    fn open(self, panel: Panel) {
+        if self.busy.with_untracked(Option::is_some)
+            || self
+                .panel
+                .with_untracked(|open| open.as_ref() == Some(&panel))
+        {
+            return;
+        }
+        self.clear();
+        self.panel.set(Some(panel));
+    }
+
+    fn close_panel(self) -> impl IntoView + use<> {
+        view! {
+            <Button
+                variant=ButtonVariant::Outline
+                disabled=self.working()
+                on_click=Callback::new(move |_| {
+                    self.panel.set(None);
+                    focus_later("customer-addresses".into());
+                })
+            >
+                {t("common.close_form")}
+            </Button>
+        }
+    }
+
+    fn close_edit(self) -> impl IntoView + use<> {
+        view! {
+            <Button
+                variant=ButtonVariant::Outline
+                disabled=self.working()
+                on_click=Callback::new(move |_| {
+                    self.editing.set(false);
+                    focus_later("customer-header".into());
+                })
+            >
+                {t("common.close_form")}
+            </Button>
+        }
+    }
+
+    fn editor(self) -> impl IntoView + use<> {
+        let path = self.id.with_value(|id| customer_path(id));
+        let fresh = load_with(self.api.get_value(), move |api| {
+            let path = path.clone();
+            async move { api.get::<Customer>(&path).await }
+        });
+        let saving = self.doing(Write::Profile);
+        let working = self.working();
+        view! {
+            {fresh.view_as(None, t("customers.form_loading"), t("customers.detail_error"), move |now: Customer| {
+                let form = CustomerForm::new(Some(&now));
+                self.customer.set(now);
+                focus_later("customer-email".into());
+                view! {
+                    <form
+                        class="stack"
+                        aria-label=t("customers.save")
+                        novalidate
+                        on:submit=move |event| {
+                            event.prevent_default();
+                            self.save(form);
+                        }
+                    >
+                        {form.fields(saving)}
+                        <div class="actions">
+                            {self.close_edit()}
+                            <Button submit=true disabled=working loading=saving>
+                                {move || if saving.get() { t("customers.saving") } else { t("customers.save") }}
+                            </Button>
+                        </div>
+                    </form>
+                }
+            })}
+            <Show when=move || !fresh.state.with(|s| matches!(s, Some(Ok(_))))>
+                <div class="actions">{self.close_edit()}</div>
+            </Show>
+        }
+    }
+
+    fn address_form(self, form: AddressForm, title: &'static str) -> impl IntoView + use<> {
+        let saving = self.doing(Write::Address);
+        let working = self.working();
+        focus_later("address-label".into());
+        view! {
+            <form
+                class="stack"
+                aria-label=title
+                novalidate
+                on:submit=move |event| {
+                    event.prevent_default();
+                    self.save_address(form);
+                }
+            >
+                <h3>{title}</h3>
+                {form.fields(saving)}
+                <div class="actions">
+                    {self.close_panel()}
+                    <Button variant=ButtonVariant::Outline submit=true disabled=working loading=saving>
+                        {move || if saving.get() { t("address.saving") } else { t("address.save") }}
+                    </Button>
+                </div>
+            </form>
+        }
+    }
+
+    fn address_panel(self) -> Option<AnyView> {
+        let panel = self.panel.get()?;
+        Some(match panel {
+            Panel::Add => {
+                let first = self
+                    .addresses
+                    .state
+                    .with_untracked(|s| matches!(s, Some(Ok(book)) if book.is_empty()));
+                view! {
+                    <div class="variant">
+                        {self.address_form(AddressForm::new(None, first), t("address.add"))}
+                    </div>
+                }
+                .into_any()
+            }
+            Panel::Edit(address) => {
+                let path = self.id.with_value(|id| address_path(id, &address));
+                let fresh = load_with(self.api.get_value(), move |api| {
+                    let path = path.clone();
+                    async move { api.get::<Address>(&path).await }
+                });
+                view! {
+                    <div class="variant">
+                        {fresh.view_as(None, t("address.form_loading"), t("address.load_error"), move |now: Address| {
+                            self.address_form(AddressForm::new(Some(&now), false), t("address.edit"))
+                        })}
+                        <Show when=move || !fresh.state.with(|s| matches!(s, Some(Ok(_))))>
+                            <div class="actions">{self.close_panel()}</div>
+                        </Show>
+                    </div>
+                }
+                .into_any()
+            }
+        })
+    }
+
+    fn book(self) -> impl IntoView + use<> {
+        let working = self.working();
+        let writable = self.writable;
+        let add = move || {
+            (writable && self.panel.with(Option::is_none)).then(|| view! {
+                <Button variant=ButtonVariant::Outline disabled=working on_click=Callback::new(move |_| self.open(Panel::Add))>
+                    {t("address.add")}
+                </Button>
+            })
+        };
+        view! {
+            <Card title=t("address.title")>
+                <div class="stack" id="customer-addresses" tabindex="-1">
+                    <Banner message=self.book_notice tone="success"/>
+                    <Banner message=self.book_error/>
+                    {move || self.address_panel()}
+                    {self.addresses.view_as(None, t("address.loading"), t("address.error"), move |book: Vec<Address>| {
+                        if book.is_empty() {
+                            return view! {
+                                <EmptyState heading=t("address.empty") body=t("address.empty_body")>{add}</EmptyState>
+                            }
+                            .into_any();
+                        }
+                        view! {
+                            <div class="spread">
+                                <p class="eu-label">{items(book.len())}</p>
+                                {add}
+                            </div>
+                            <ul class="variant-list">
+                                {book.into_iter().map(|a| {
+                                    let title = a.title();
+                                    let actions = writable.then(|| {
+                                        let confirm = RwSignal::new(false);
+                                        let removing = self.doing(Write::Remove(a.id.clone()));
+                                        let id = StoredValue::new(a.id.clone());
+                                        view! {
+                                            <div class="actions start">
+                                                <button
+                                                    type="button"
+                                                    class="eu-button"
+                                                    data-variant="outline"
+                                                    aria-label=format!("{} {title}", t("address.edit"))
+                                                    disabled=move || working.get()
+                                                    on:click=move |_| self.open(Panel::Edit(id.get_value()))
+                                                >
+                                                    {t("address.edit")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="eu-button"
+                                                    data-variant="destructive"
+                                                    aria-label=format!("{} {title}", t("address.delete"))
+                                                    aria-busy=move || removing.get().then_some("true")
+                                                    disabled=move || working.get()
+                                                    on:click=move |_| confirm.set(true)
+                                                >
+                                                    {t("address.delete")}
+                                                </button>
+                                            </div>
+                                            <ConfirmDialog
+                                                open=confirm
+                                                title=t("address.delete")
+                                                message=t("address.delete_confirm")
+                                                confirm_label=t("address.delete")
+                                                dismiss_label=t("address.keep")
+                                                destructive=true
+                                                on_confirm=Callback::new(move |()| self.remove_address(id.get_value()))
+                                            />
+                                        }
+                                    });
+                                    view! {
+                                        <li class="variant" aria-label=title.clone()>
+                                            {address_summary(&a)}
+                                            {actions}
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }
+                        .into_any()
+                    })}
+                </div>
+            </Card>
+        }
+    }
+
+    fn view(self) -> impl IntoView + use<> {
+        let working = self.working();
+        let deleting = self.doing(Write::Delete);
+        let confirm = RwSignal::new(false);
+        let deletable =
+            Memo::new(move |_| self.writable && self.customer.with(|c| c.can_be_deleted));
+        let editing = self.editing;
+        let open_edit = Callback::new(move |_| {
+            self.clear();
+            editing.set(true);
+        });
+        let profile_card = move || {
+            if editing.get() {
+                return self.editor().into_any();
+            }
+            view! {
+                {move || self.customer.with(|c| self.context.with_value(|ctx| profile(c, &ctx.timezone)))}
+                <Show when=move || deletable.get()>
+                    <div class="actions start divider">
+                        <Button variant=ButtonVariant::Destructive disabled=working loading=deleting on_click=Callback::new(move |_| confirm.set(true))>
+                            {t("customers.delete")}
+                        </Button>
+                    </div>
+                </Show>
+            }
+            .into_any()
+        };
+        let orders = self.orders.map(|orders| view! {
+            <Card title=t("orders.title")>
+                {orders.view_as(Some(5), t("customers.orders_loading"), t("customers.orders_error"), move |rows: Vec<Order>| {
+                    if rows.is_empty() {
+                        return view! { <EmptyState heading=t("orders.empty") body=t("customers.orders_empty_body")/> }.into_any();
+                    }
+                    let href = move |path: &str| self.store.with_value(|s| store_href(s, path));
+                    view! {
+                        <p class="eu-label">{items(rows.len())}</p>
+                        {self.context.with_value(|ctx| order_rows(rows, &href, ctx))}
+                    }
+                    .into_any()
+                })}
+            </Card>
+        });
+        view! {
+            <header class="page-header top" id="customer-header" tabindex="-1">
+                <div class="stack tight">
+                    {move || {
+                        let email = self.customer.with(|c| c.email.clone());
+                        view! {
+                            <div class="order-number">
+                                <h1>{email.clone()}</h1>
+                                <CopyButton value=email label=t("customers.copy_email")/>
+                            </div>
+                        }
+                    }}
+                </div>
+                {self.writable.then(|| view! {
+                    <Show when=move || !editing.get()>
+                        <div class="actions">
+                            <Button disabled=working on_click=open_edit>{t("customers.edit")}</Button>
+                        </div>
+                    </Show>
+                })}
+            </header>
+            <Banner message=self.notice tone="success"/>
+            <Banner message=self.error/>
+            <Card title=t("customers.profile")>{profile_card}</Card>
+            {orders}
+            {self.book()}
+            {self.writable.then(|| view! {
+                <ConfirmDialog
+                    open=confirm
+                    title=t("customers.delete")
+                    message=t("customers.delete_confirm")
+                    confirm_label=t("customers.delete")
+                    dismiss_label=t("customers.keep")
+                    destructive=true
+                    on_confirm=Callback::new(move |()| self.delete())
+                />
+            })}
+        }
     }
 }

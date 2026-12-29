@@ -3,7 +3,8 @@ mod common;
 use common::{Fake, signed_in};
 use ecom_dashboard_core::{Permissions, StoreClient};
 use ecom_rust_admin::customers::{
-    Customer, CustomerForm, customer_rows, customers_path, delete_error, profile,
+    Address, AddressForm, Customer, CustomerForm, address_summary, customer_rows, customers_path,
+    delete_error, orders_path, profile,
 };
 use ecom_rust_admin::locale::t;
 use futures_executor::block_on;
@@ -154,6 +155,128 @@ fn only_deletable_customers_offer_delete() {
         assert_eq!(
             delete_error(&err),
             "This customer has orders, so the account cannot be deleted."
+        );
+    });
+}
+
+#[test]
+fn customer_edits_send_only_changes() {
+    run(|fake, api| {
+        let stored = parse(customer());
+        let form = CustomerForm::new(Some(&stored));
+        assert_eq!(block_on(form.submit(&api)), Some(stored));
+        assert!(fake.keys().is_empty());
+
+        form.inputs.get("phone").set(String::new());
+        form.inputs.get("email").set("grace@example.com".into());
+        assert!(
+            form.fields(false.into())
+                .to_html()
+                .contains(t("customers.email_moves"))
+        );
+        fake.reply("PATCH /customers/c1", 200, customer());
+        assert!(block_on(form.submit(&api)).is_some());
+        assert_eq!(
+            fake.bodies("PATCH /customers/c1")[0],
+            json!({ "email": "grace@example.com", "phone": null })
+        );
+        assert_eq!(orders_path("c1"), "/orders?filter[customer_id][eq]=c1");
+    });
+}
+
+fn address() -> Value {
+    json!({ "id": "a1", "label": "Home", "first_name": "Ada", "last_name": "Lovelace",
+        "company": null, "address1": "1 Main", "address2": null, "city": "Austin",
+        "postal_code": "78701", "country_code": "US", "state_code": "TX", "state_name": null,
+        "phone": null, "is_default_billing": true, "is_default_shipping": true,
+        "created_at": "2026-12-29T10:00:00Z", "updated_at": "2026-12-29T10:00:00Z" })
+}
+
+#[test]
+fn adds_an_address() {
+    run(|fake, api| {
+        let form = AddressForm::new(None, false);
+        assert!(
+            form.fields(false.into())
+                .to_html()
+                .contains(t("address.form_help"))
+        );
+        assert!(form.call("c1").is_none());
+        let errors = form.inputs.errors.get_untracked();
+        assert_eq!(errors.len(), 6);
+        for (key, value) in [
+            ("first_name", "Ada"),
+            ("last_name", "Lovelace"),
+            ("address1", "1 Main"),
+            ("city", "Austin"),
+            ("postal_code", "78701"),
+            ("country_code", "usa"),
+        ] {
+            form.inputs.get(key).set(value.into());
+        }
+        assert!(form.call("c1").is_none());
+        assert_eq!(
+            form.inputs.errors.get_untracked()["country_code"],
+            t("taxes.country_invalid")
+        );
+        form.inputs.get("country_code").set("us".into());
+        form.default.set(true);
+        fake.reply(
+            "POST /customers/c1/addresses",
+            422,
+            refusal("label_taken", "label", "is already used"),
+        );
+        assert!(block_on(form.submit(&api, "c1")).is_err());
+        assert_eq!(
+            form.inputs.errors.get_untracked()["label"],
+            t("error.label_taken")
+        );
+        fake.reply("POST /customers/c1/addresses", 201, address());
+        assert!(block_on(form.submit(&api, "c1")).unwrap());
+        assert_eq!(
+            fake.bodies("POST /customers/c1/addresses")[1],
+            json!({ "label": null, "first_name": "Ada", "last_name": "Lovelace",
+                "address1": "1 Main", "address2": null, "city": "Austin", "state_code": null,
+                "postal_code": "78701", "country_code": "US",
+                "is_default_billing": true, "is_default_shipping": true })
+        );
+        assert!(AddressForm::new(None, true).default.get_untracked());
+    });
+}
+
+#[test]
+fn address_edits_keep_untouched_values() {
+    run(|fake, api| {
+        let mut stored: Address = serde_json::from_value(address()).unwrap();
+        let html = address_summary(&stored).to_html();
+        for text in ["Home", "Default", "Ada Lovelace", "Austin, TX, 78701", "US"] {
+            assert!(html.contains(text), "{text}");
+        }
+        stored.is_default_billing = false;
+        stored.postal_code = None;
+        assert!(
+            address_summary(&stored)
+                .to_html()
+                .contains("Default shipping")
+        );
+        let form = AddressForm::new(Some(&stored), false);
+        assert!(!block_on(form.submit(&api, "c1")).unwrap());
+        assert!(fake.keys().is_empty());
+
+        form.inputs.get("city").set("Dallas".into());
+        let call = form.call("c1").unwrap();
+        assert_eq!(
+            (call.method, call.path.as_str()),
+            ("PATCH", "/customers/c1/addresses/a1")
+        );
+        assert_eq!(call.body.unwrap(), json!({ "city": "Dallas" }));
+
+        form.inputs.get("country_code").set("CA".into());
+        form.default.set(true);
+        assert_eq!(
+            form.call("c1").unwrap().body.unwrap(),
+            json!({ "city": "Dallas", "country_code": "CA", "state_code": "TX",
+                "is_default_billing": true, "is_default_shipping": true })
         );
     });
 }
