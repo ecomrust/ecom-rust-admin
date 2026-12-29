@@ -218,33 +218,18 @@ pub async fn existing_level(
 
 /// The message for a failed stock write.
 pub fn stock_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
-    let known = match err.code() {
-        "negative_stock" => Some(t("error.negative_stock")),
-        "same_location" => Some(t("error.same_location")),
-        "insufficient_stock" => Some(t("error.insufficient_stock")),
-        "items_required" => Some(t("error.items_required")),
-        "not_editable" | "invalid_transition" => Some(t("error.not_editable")),
-        "incoming_stock" => Some(t("error.incoming_stock")),
-        "quantity_overflow" => Some(t("error.quantity_overflow")),
-        "location_deleted" => Some(t("error.location_deleted")),
-        _ => None,
-    };
-    if let Some(known) = known {
-        return known.into();
-    }
-    if err.status() == Some(401) {
-        return t("error.session").into();
-    }
-    let fields = field_errors(err);
-    if fields.is_empty() && err.status().is_some_and(|status| status < 500) {
-        return crate::ui::write_error(err, banner, shown);
-    }
-    fields
-        .iter()
-        .filter(|(field, _)| !shown.contains(&field.as_str()))
-        .fold(banner.to_owned(), |out, (field, message)| {
-            format!("{out} {field}: {message}.")
-        })
+    let known = [
+        ("negative_stock", t("error.negative_stock")),
+        ("same_location", t("error.same_location")),
+        ("insufficient_stock", t("error.insufficient_stock")),
+        ("items_required", t("error.items_required")),
+        ("not_editable", t("error.not_editable")),
+        ("invalid_transition", t("error.not_editable")),
+        ("incoming_stock", t("error.incoming_stock")),
+        ("quantity_overflow", t("error.quantity_overflow")),
+        ("location_deleted", t("error.location_deleted")),
+    ];
+    crate::ui::known_error(err, &known, banner, shown)
 }
 
 pub fn saved(record: &str) -> String {
@@ -285,9 +270,11 @@ pub fn list_action<T: Send + Sync + 'static>(
     Signal::derive(move || {
         allowed
             && (filtered.get()
-                || list
-                    .state
-                    .with(|s| !matches!(s, Some(Ok(page)) if page.data.is_empty())))
+                || list.state.with(|s| match s {
+                    None => false,
+                    Some(Ok(page)) => !page.data.is_empty(),
+                    Some(Err(_)) => true,
+                }))
     })
 }
 

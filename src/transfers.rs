@@ -331,7 +331,7 @@ pub fn over_received(value: &str, outstanding: i32) -> bool {
 }
 
 /// Reads a one-time flag from the address and removes it, so a reload does not repeat it.
-fn take_flag(flag: &str) -> bool {
+pub fn take_flag(flag: &str) -> bool {
     let present = use_query_map().with_untracked(|q| q.get(flag).is_some());
     if present {
         let navigate = use_navigate();
@@ -1021,7 +1021,7 @@ impl Detail {
             if let Some(now) = closed {
                 self.transfer.set(now);
                 self.panel.set(None);
-                self.error.set(Some(t("error.not_editable").into()));
+                self.error.set(Some(t("transfer.already_closed").into()));
             }
         });
         let receiving = self.doing(Action::Receive);
@@ -1113,6 +1113,9 @@ impl Detail {
                             t("transfer.cancel_error"),
                             &["on_in_transit", "reason"],
                         );
+                        if err.code() == "location_deleted" && outcome == "restock" {
+                            error.try_set(Some(t("transfer.cancel_location_deleted").into()));
+                        }
                         None
                     }
                 }

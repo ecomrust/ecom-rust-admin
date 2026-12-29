@@ -480,6 +480,7 @@ async function run() {
   await page.see("Stoneware Mug");
   await page.settled();
   assert.equal(page.requests.some((r) => r.url.endsWith("/payments")), false);
+  assert.equal(page.requests.some((r) => r.url.endsWith("/fulfillments")), false);
   assert.equal(await page.disabled("Cancel order"), undefined);
   await page.goto(`${kernel.origin}${productPath}`);
   await until("read-only editor", () => page.eval(() => document.querySelector("#name")?.disabled));
@@ -525,6 +526,7 @@ async function run() {
     const text = "x".repeat(70);
     if (req.url.endsWith(`/orders/${order.id}`)) return { ...body, email: `${text}@example.com`, number: text, items: body.items.map((i) => ({ ...i, name: text, sku: text })) };
     if (req.url.endsWith("/payments")) return { ...body, data: body.data.map((p) => ({ ...p, payment_method: { ...p.payment_method, name: text } })) };
+    if (req.url.endsWith("/fulfillments")) return { ...body, data: body.data.map((f) => ({ ...f, number: text, stock_location_name: text, delivery_method_name: text, tracking_number: text, carrier: text, items: f.items.map((i) => ({ ...i, name: text })) })) };
     return null;
   });
   await page.reload();
@@ -543,9 +545,14 @@ async function run() {
   await page.see("canceled");
   await until("payment voided", () => page.eval(() => document.querySelector('section[aria-label="Payment"]')?.innerText.includes("void")));
   assert.equal(await page.disabled("Cancel order"), undefined);
+  await until("fulfillment canceled", () => page.eval(() => document.querySelector('section[aria-label="Fulfillment"]')?.innerText.includes("canceled")));
+  assert.equal(await page.disabled("Fulfill items"), undefined);
+
+  await deliverySettings({ store, base });
+  await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
 
   step("reload restore and sign out");
-  await page.reload();
+  await page.goto(orderUrl);
   await page.see("canceled");
   assert.equal(await page.path(), `/admin/${store}/orders/${order.id}`);
   await page.click("Sign out");
@@ -746,7 +753,7 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await api("POST", `/admin/stock_transfers/${raced.id}/cancel`, staff, { on_in_transit: "restock" });
   await page.click("Receive transfer");
   await status("canceled");
-  await page.see("This record can no longer be edited. Reload it to see its current status.");
+  await page.see("This transfer has already been closed.");
   assert.equal(await page.exists(receive), false);
 
   const spare = await draft();
@@ -805,4 +812,310 @@ async function inventory({ store, base, productPath, order, shopper }) {
   await page.see("This page does not exist.");
   await page.goto(doneUrl);
   await status("received");
+}
+
+async function staffHeaders(store) {
+  const session = await api("POST", "/admin/auth/login", {}, { email, password });
+  return { authorization: `Bearer ${session.access_token}`, "x-ecom-store-id": store };
+}
+
+function accents() {
+  return page.eval(() => [...document.querySelectorAll('main .eu-button[data-variant="default"]')].filter((b) => b.getClientRects().length).length);
+}
+
+function as(permissions) {
+  return page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions } : null));
+}
+
+async function deliverySettings({ store, base }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/settings/delivery`;
+  const zones = async () => (await api("GET", "/admin/delivery_zones", staff)).data;
+  const methods = async () => (await api("GET", "/admin/delivery_methods", staff)).data;
+
+  step("delivery settings");
+  await page.click("Settings", "nav");
+  await page.see("Shipping");
+  await checkLayouts("settings");
+  await page.click("Delivery", "main");
+  await page.see("No delivery zones yet");
+  await page.see("Digital items are delivered by download link after payment.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("delivery-empty");
+
+  await page.click("Create delivery zone");
+  await page.see("Name the zone and list the country codes it covers.");
+  await page.click("Create delivery zone", "form");
+  await page.see("Could not save this delivery zone. Fix the highlighted fields and save again.");
+  await page.fill("#zone-name", "North America");
+  await page.fill("#zone-members", "USA");
+  await page.click("Create delivery zone", "form");
+  await until("members error", () => page.exists('#zone-members[aria-invalid="true"]'));
+  await checkLayouts("zone-form");
+  await page.fill("#zone-members", "us, ca");
+  await page.click("Create delivery zone", "form");
+  await page.see("Delivery zone saved.");
+  await page.see("CA, US");
+  assert.equal(await page.path(), `/admin/${store}/settings/delivery`);
+  const [zone] = await zones();
+
+  await page.click("Create delivery zone");
+  await page.gone("Delivery zone saved.");
+  await page.fill("#zone-name", "north america");
+  await page.fill("#zone-members", "MX");
+  await page.click("Create delivery zone", "form");
+  await page.see("That name is already in use. Choose another name.");
+  await page.click("Close form");
+  await page.click("North America");
+  await until("zone editor", async () => (await page.value("#zone-members")) === "CA, US");
+  await page.fill("#zone-members", "CA, US, MX");
+  await page.click("Save delivery zone");
+  await page.see("CA, MX, US");
+
+  await page.click("Create delivery method");
+  await page.see("Name the method and set its shipping rate.");
+  await page.click("Create delivery method", "form");
+  await page.see("Could not save this delivery method. Fix the highlighted fields and save again.");
+  await page.fill("#method-name", "Express");
+  await page.choose("#method-zone", "North America");
+  await page.click("Per item");
+  await page.fill("#method-amount", "2.50");
+  await page.fill("#method-min", "2");
+  await page.fill("#method-max", "1");
+  await page.click("Create delivery method", "form");
+  await page.see("Enter at least the minimum number of days.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("method-form", { mobile: true });
+  await page.fill("#method-max", "4");
+  await page.click("Create delivery method", "form");
+  await page.see("Delivery method saved.");
+  await page.see("USD 2.50 per item");
+  const express = (await methods()).find((m) => m.name === "Express");
+  assert.equal(express.calculator.kind, "per_item");
+  assert.equal(express.delivery_zone_id, zone.id);
+  await checkLayouts("delivery", { desktop: true, mobile: true });
+
+  const methodUrl = `${url}/methods/${express.id}`;
+  await page.click("Express");
+  await until("method editor", async () => (await page.value("#method-amount")) === "2.50");
+  assert.equal(await page.eval(() => document.querySelector("#method-zone").selectedOptions[0].text), "North America");
+  await page.fill("#method-name", "Express Plus");
+  await page.click("Flat rate");
+  await page.fill("#method-amount", "9");
+  await page.fill("#method-min", "");
+  await page.click("Visible to shoppers");
+  await page.click("Save delivery method");
+  await page.see("Delivery method saved.");
+  const edited = await api("GET", `/admin/delivery_methods/${express.id}`, staff);
+  assert.equal(edited.name, "Express Plus");
+  assert.equal(edited.calculator.kind, "flat_rate");
+  assert.equal(edited.estimated_transit_business_days_min, null);
+  assert.equal(edited.storefront_visible, false);
+  await checkLayouts("method-editor");
+
+  const digital = (await methods()).find((m) => m.fulfillment_type === "digital");
+  await page.goto(`${url}/methods/${digital.id}`);
+  await page.see("Digital items are delivered by download link after payment.");
+  assert.equal(await page.disabled("Save delivery method"), undefined);
+
+  step("delivery permissions and errors");
+  page.requests.length = 0;
+  await as(["read_settings"]);
+  await page.goto(url);
+  await page.see("North America");
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.endsWith("/delivery_methods")), false);
+  assert.ok(!(await page.text()).includes("Create delivery"));
+  await page.click("North America");
+  await until("read-only zone", () => page.exists('section[aria-label="Delivery zone"] dl'));
+  assert.equal(await page.exists("#zone-name"), false);
+  await as(["read_delivery_methods", "write_delivery_methods"]);
+  await page.goto(url);
+  await page.see("Express Plus");
+  assert.ok(!(await page.text()).includes("Create delivery zone"));
+  await as(["read_delivery_methods"]);
+  await page.goto(methodUrl);
+  await page.see("Express Plus");
+  assert.equal(await page.disabled("Save delivery method"), undefined);
+  await as(["read_stock"]);
+  await page.goto(`${base}/settings`);
+  await page.see("No settings available");
+  await checkLayouts("settings-empty");
+  await page.rewriting((req, body) => (req.url.endsWith("/delivery_methods") ? { ...body, data: [] } : null));
+  await page.goto(url);
+  await page.see("No delivery methods yet");
+  assert.equal(await accents(), 1);
+  await checkLayouts("methods-empty");
+  await page.rewriting(null);
+  await loadFails("/delivery_zones", url, "Could not load delivery zones. Retry to view them.");
+  await loadFails("/delivery_methods", url, "Could not load delivery methods. Retry to view them.");
+  await loadFails(`/delivery_zones/${zone.id}`, `${url}?zone=${zone.id}`, "Could not load this delivery zone. Retry, or return to delivery.");
+  await loadFails(`/delivery_methods/${express.id}`, methodUrl, "Could not load this delivery method. Retry, or return to delivery.");
+
+  step("delete delivery setup");
+  await page.click("Delete delivery method");
+  await page.see("Shoppers will no longer be offered this delivery method.");
+  await page.click("Delete delivery method", "dialog[open]");
+  await page.see("Delivery method deleted.");
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
+  await page.gone("Express Plus");
+  await api("POST", "/admin/delivery_methods", staff, { name: "Doomed", delivery_zone_id: zone.id, calculator: { kind: "flat_rate", amount: "1" } });
+  await page.reload();
+  await page.see("Doomed");
+  await page.click("North America");
+  await page.click("Delete delivery zone");
+  await page.see("This deletes the zone and every delivery method in it.");
+  await page.click("Delete delivery zone", "dialog[open]");
+  await page.see("Delivery zone deleted.");
+  await page.see("No delivery zones yet");
+  await page.gone("Doomed");
+  await page.click("Back to settings");
+  await until("settings", async () => (await page.path()).endsWith("/settings"));
+}
+
+async function fulfillment({ store, base, shopper, variant, method }) {
+  const staff = await staffHeaders(store);
+  const place = async () => {
+    const cart = await api("POST", "/store/carts", shopper, {});
+    const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+    const path = `/store/carts/${cart.id}`;
+    await api("POST", `${path}/items`, guest, { variant_id: variant, quantity: 3 });
+    await api("PATCH", path, guest, {
+      email: "ship@example.com",
+      delivery_method_id: method,
+      shipping_address: { first_name: "Lin", last_name: "Buyer", address1: "2 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+    });
+    const pay = await api("GET", `${path}/payment_methods`, guest);
+    await api("POST", `${path}/payments`, guest, { payment_method_id: pay.data[0].id });
+    const ready = await api("GET", path, guest);
+    return (await api("POST", `${path}/complete`, guest, { expected_total: ready.total })).order;
+  };
+  const order = await place();
+  const url = `${base}/orders/${order.id}`;
+  const list = async (o = order) => (await api("GET", `/admin/orders/${o.id}/fulfillments`, staff)).data;
+  const card = 'section[aria-label="Fulfillment"]';
+  const form = 'form[aria-label="Fulfill items"]';
+  const badge = (want) => until(`order ${want}`, () => page.eval((want) => [...document.querySelectorAll(".page-header .eu-badge")].some((b) => b.innerText === want), want));
+  const block = (n) => `li[aria-label="${order.number}-F${n}"]`;
+
+  step("fulfillment");
+  await page.goto(url);
+  await page.see(`${order.number}-F1`);
+  const [first] = await list();
+  await page.see(first.stock_location_name);
+  assert.equal(await accents(), 1);
+  assert.equal(await page.disabled("Cancel order"), false);
+  await checkLayouts("fulfillment");
+
+  await page.click("Fulfill items", ".page-header");
+  await page.see("Choose how many units of each item are going out. Enter a tracking number to record the shipment.");
+  const qty = `#fulfill-${first.items[0].line_item_id}`;
+  assert.equal(await page.value(qty), "3");
+  assert.equal(await accents(), 1);
+  assert.equal(await page.eval(() => document.querySelector('form[aria-label="Fulfill items"] input[type=checkbox]').checked), true);
+  await page.fill(qty, "4");
+  await page.fill("#carrier", "UPS");
+  await page.click("Fulfill items", form);
+  await page.see("Enter a whole number from 0 to 3.");
+  await page.see("Enter a tracking number.");
+  await checkLayouts("fulfill-error");
+  await page.fill(qty, "1");
+  await page.fill("#tracking-number", "1z999");
+  await page.click("Fulfill items", ".page-header");
+  await page.settled();
+  assert.equal(await page.value(qty), "1");
+  assert.equal(await page.value("#tracking-number"), "1z999");
+  await page.intercepting((req) => (req.url.endsWith("/fulfill") ? { status: 422, body: { error: { code: "order_not_paid", message: "unpaid" } } } : null));
+  await page.click("Fulfill items", form);
+  await page.see("This order is not paid yet. Record the payment before fulfilling.");
+  await page.intercepting(null);
+  await checkLayouts("fulfill-form", { mobile: true });
+  await page.click("Fulfill items", form);
+  await page.see("Fulfillment saved.");
+  await badge("partial");
+  await page.see(`${order.number}-F2`);
+  await page.see("1Z999");
+  assert.equal(await page.disabled("Cancel order"), undefined);
+  assert.deepEqual((await list()).map((f) => [f.status, f.items[0].quantity, f.carrier]), [["fulfilled", 1, "UPS"], ["unfulfilled", 2, null]]);
+  await checkLayouts("fulfillment-partial", { desktop: true, mobile: true });
+
+  await page.click("Edit tracking", block(1));
+  assert.equal(await page.value("#tracking-number"), "1Z999");
+  assert.equal(await accents(), 1);
+  await page.fill("#tracking-number", "");
+  await page.see("Enter the carrier's tracking number for this shipment.");
+  await page.click("Save tracking");
+  await page.see("Could not save tracking. Check the tracking number and save again.");
+  await checkLayouts("tracking-form");
+  await page.fill("#tracking-number", "trk2");
+  await page.fill("#carrier", "");
+  await page.click("Save tracking");
+  await page.see("Tracking saved.");
+  await page.see("TRK2");
+  assert.equal((await list())[0].carrier, null);
+
+  await page.click("Mark delivered", block(1));
+  await page.see("Fulfillment marked delivered.");
+  await until("delivered", () => page.eval((b) => document.querySelector(b)?.innerText.includes("delivered"), block(1)));
+
+  await page.click("Cancel fulfillment", block(2));
+  await page.see("This cancels the unfulfilled shipment and releases its allocated stock.");
+  await page.click("Keep fulfillment", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await page.click("Cancel fulfillment", block(2));
+  await page.click("Cancel fulfillment", "dialog[open]");
+  await page.see("Fulfillment canceled.");
+  await badge("delivered");
+  assert.equal(await accents(), 0);
+
+  step("fulfillment races and states");
+  const other = await place();
+  const otherUrl = `${base}/orders/${other.id}`;
+  await page.goto(otherUrl);
+  await page.see(`${other.number}-F1`);
+  const [theirs] = await list(other);
+  await api("POST", `/admin/orders/${other.id}/fulfillments/${theirs.id}/fulfill`, staff, { items: [{ line_item_id: theirs.items[0].line_item_id, quantity: 1 }] });
+  await page.click("Cancel order");
+  await page.click("Cancel order", "dialog[open]");
+  await page.see("This order has shipped items, so it can no longer be canceled.");
+  await badge("partial");
+  await checkLayouts("cancel-refused");
+
+  const rest = (await list(other))[1];
+  await page.click("Edit tracking", `li[aria-label="${other.number}-F1"]`);
+  await page.fill("#tracking-number", "later");
+  await page.click("Save tracking");
+  await page.see("Tracking saved.");
+  await page.gone("This order has shipped items, so it can no longer be canceled.");
+  await page.click("Fulfill items", ".page-header");
+  await until("form", () => page.exists(form));
+  await api("POST", `/admin/orders/${other.id}/fulfillments/${rest.id}/fulfill`, staff, { tracking_number: "OTHER" });
+  await page.click("Fulfill items", form);
+  await page.see("This fulfillment changed since you opened it. Its current status is shown.");
+  await badge("fulfilled");
+
+  await page.rewriting((req, body) => {
+    if (!req.url.endsWith("/fulfillments")) return null;
+    const f = { ...body.data[0], status: "unfulfilled", tracking_number: null, fulfilled_at: null };
+    return { ...body, data: [f, { ...f, id: "second", number: "SECOND" }] };
+  });
+  await page.reload();
+  await page.see("SECOND");
+  assert.equal(await accents(), 1);
+  await page.click("Fulfill items", 'li[aria-label="SECOND"]');
+  await until("second form", () => page.exists(`li[aria-label="SECOND"] ${form}`));
+  assert.equal(await accents(), 1);
+  await checkLayouts("fulfillment-several");
+  await page.rewriting((req, body) => (req.url.endsWith("/fulfillments") ? { ...body, data: [] } : null));
+  await page.reload();
+  await page.see("No fulfillments yet");
+  await checkLayouts("fulfillment-empty");
+  await as(["read_orders", "read_fulfillments"]);
+  await page.reload();
+  await page.see("OTHER");
+  assert.equal(await page.disabled("Mark delivered"), undefined);
+  await page.rewriting(null);
+  await loadFails("/fulfillments", otherUrl, "Could not load fulfillments. Retry to manage shipping for this order.");
+  await page.see("OTHER");
+  assert.ok(await page.exists(card));
 }

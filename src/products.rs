@@ -20,13 +20,15 @@ where
     Load::new(move || load(api.clone()))
 }
 
-/// The header action, unless the empty state already shows it.
+/// The header action once the list has loaded, unless the empty state shows it.
 pub fn header_action<T: Send + Sync + 'static>(load: Load<Vec<T>>, allowed: bool) -> Signal<bool> {
     Signal::derive(move || {
         allowed
-            && load
-                .state
-                .with(|state| !matches!(state, Some(Ok(rows)) if rows.is_empty()))
+            && load.state.with(|state| match state {
+                None => false,
+                Some(Ok(rows)) => !rows.is_empty(),
+                Some(Err(_)) => true,
+            })
     })
 }
 

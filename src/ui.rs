@@ -44,6 +44,31 @@ pub fn write_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
         })
 }
 
+/// The banner text for a failed write, preferring the copy for a known error code.
+pub fn known_error(
+    err: &ClientError,
+    known: &[(&str, &str)],
+    banner: &str,
+    shown: &[&str],
+) -> String {
+    if let Some((_, copy)) = known.iter().find(|(code, _)| *code == err.code()) {
+        return (*copy).into();
+    }
+    if err.status() == Some(401) {
+        return t("error.session").into();
+    }
+    let fields = field_errors(err);
+    if fields.is_empty() && err.status().is_some_and(|status| status < 500) {
+        return write_error(err, banner, shown);
+    }
+    fields
+        .iter()
+        .filter(|(field, _)| !shown.contains(&field.as_str()))
+        .fold(banner.to_owned(), |out, (field, message)| {
+            format!("{out} {field}: {message}.")
+        })
+}
+
 pub fn error_for(fields: RwSignal<Fields>, key: impl Into<String>) -> Signal<Option<String>> {
     let key = key.into();
     Signal::derive(move || fields.with(|fields| fields.get(&key).cloned()))
@@ -335,6 +360,31 @@ pub fn Choices(
                         }
                     })
             }}
+        </fieldset>
+    }
+}
+
+/// A single labelled checkbox inside a fieldset.
+#[component]
+pub fn Checkbox(
+    legend: &'static str,
+    label: &'static str,
+    value: RwSignal<bool>,
+    #[prop(optional, into)] disabled: Signal<bool>,
+) -> impl IntoView {
+    view! {
+        <fieldset class="plain" disabled=move || disabled.get()>
+            <legend class="small">{legend}</legend>
+            <div class="checks">
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || value.get()
+                        on:change=move |event| value.set(event_target_checked(&event))
+                    />
+                    <span>{label}</span>
+                </label>
+            </div>
         </fieldset>
     }
 }
