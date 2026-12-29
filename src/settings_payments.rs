@@ -1,0 +1,555 @@
+//! The payment method list and its create and edit form.
+
+use std::collections::BTreeMap;
+
+use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient, store_href};
+use ecom_ui::{Button, ButtonVariant, Table, TextField};
+use leptos::prelude::*;
+use leptos_router::hooks::use_query_map;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::{self, Call, encode, optional};
+use crate::inventory::{invalid, saved};
+use crate::locale::{items, t};
+use crate::products::{header_action, load_with, tenant};
+use crate::ui::{
+    Badge, Banner, Card, Checkbox, CopyButton, EmptyState, Fields, Header, LinkButton, Load,
+    Select, error_for, field_errors, known_error, spawn_write,
+};
+
+pub const PAGE: &str = "settings/payments";
+const METHODS: &str = "/payment_methods";
+// The provider issues this secret only once the webhook URL exists.
+const WEBHOOK_SECRET: &str = "webhook_secret";
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Provider {
+    pub provider: String,
+    pub label: String,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Method {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub provider: String,
+    pub active: bool,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+    pub webhook_url: Option<String>,
+    /// The provider's label, filled in by [`methods`].
+    #[serde(skip)]
+    pub label: String,
+}
+
+impl Method {
+    fn status(&self) -> &'static str {
+        if self.active { "active" } else { "disabled" }
+    }
+}
+
+pub fn can_write(permissions: &Permissions) -> bool {
+    permissions.can("write_settings")
+}
+
+pub async fn providers(api: &StoreClient) -> Result<Vec<Provider>, ClientError> {
+    api::list(api, "/payment_providers").await
+}
+
+fn provider_label(providers: &[Provider], provider: &str) -> String {
+    providers
+        .iter()
+        .find(|p| p.provider == provider)
+        .map_or_else(|| provider.to_owned(), |p| p.label.clone())
+}
+
+pub async fn methods(api: &StoreClient) -> Result<Vec<Method>, ClientError> {
+    let mut list: Vec<Method> = api::list(api, METHODS).await?;
+    if !list.is_empty() {
+        let providers = providers(api).await?;
+        for method in &mut list {
+            method.label = provider_label(&providers, &method.provider);
+        }
+    }
+    Ok(list)
+}
+
+pub async fn method(api: &StoreClient, id: &str) -> Result<(Method, Vec<Provider>), ClientError> {
+    let mut method: Method = api.get(&format!("{METHODS}/{}", encode(id))).await?;
+    let providers = providers(api).await?;
+    method.label = provider_label(&providers, &method.provider);
+    Ok((method, providers))
+}
+
+fn secret_label(key: &str) -> String {
+    match key {
+        "secret_key" => t("payments.secret_key").into(),
+        WEBHOOK_SECRET => t("payments.webhook_secret").into(),
+        other => other.into(),
+    }
+}
+
+pub fn payment_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
+    let known = [("unknown_provider", t("error.unknown_provider"))];
+    known_error(err, &known, banner, shown)
+}
+
+#[derive(Clone, Copy)]
+pub struct MethodForm {
+    pub provider: RwSignal<String>,
+    pub name: RwSignal<String>,
+    pub description: RwSignal<String>,
+    pub active: RwSignal<bool>,
+    /// One empty input per secret any provider declares. Stored secrets never fill these.
+    pub secrets: StoredValue<BTreeMap<String, RwSignal<String>>>,
+    pub errors: RwSignal<Fields>,
+    pub error: RwSignal<Option<String>>,
+    providers: StoredValue<Vec<Provider>>,
+}
+
+impl MethodForm {
+    pub fn new(providers: Vec<Provider>) -> Self {
+        let mut secrets = BTreeMap::new();
+        for key in providers.iter().flat_map(|p| &p.secrets) {
+            secrets
+                .entry(key.clone())
+                .or_insert_with(|| RwSignal::new(String::new()));
+        }
+        let provider = match providers.as_slice() {
+            [only] => only.provider.clone(),
+            _ => String::new(),
+        };
+        Self {
+            provider: RwSignal::new(provider),
+            name: RwSignal::new(String::new()),
+            description: RwSignal::new(String::new()),
+            active: RwSignal::new(true),
+            secrets: StoredValue::new(secrets),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+            providers: StoredValue::new(providers),
+        }
+    }
+
+    pub fn secret(self, key: &str) -> Option<RwSignal<String>> {
+        self.secrets.with_value(|s| s.get(key).copied())
+    }
+
+    fn declared(self, provider: &str) -> Vec<String> {
+        self.providers.with_value(|list| {
+            list.iter()
+                .find(|p| p.provider == provider)
+                .map(|p| p.secrets.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn call(self) -> Option<Call> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let provider = self.provider.get_untracked();
+        let name = self.name.get_untracked().trim().to_owned();
+        let description = self.description.get_untracked().trim().to_owned();
+        let mut found = Fields::new();
+        if !self
+            .providers
+            .with_value(|list| list.iter().any(|p| p.provider == provider))
+        {
+            found.insert("provider".into(), t("payments.provider_invalid").into());
+        }
+        if name.is_empty() || name.chars().count() > 100 {
+            found.insert("name".into(), t("payments.name_invalid").into());
+        }
+        if description.chars().count() > 500 {
+            found.insert(
+                "description".into(),
+                t("payments.description_invalid").into(),
+            );
+        }
+        let mut secrets = BTreeMap::new();
+        for key in self.declared(&provider) {
+            let Some(input) = self.secret(&key) else {
+                continue;
+            };
+            let value = input.get_untracked().trim().to_owned();
+            if value.is_empty() {
+                if key != WEBHOOK_SECRET {
+                    found.insert(key, t("payments.secret_required").into());
+                }
+            } else if value.len() > 1024
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                found.insert(key, t("payments.secret_invalid").into());
+            } else {
+                secrets.insert(key, value);
+            }
+        }
+        if invalid(self.errors, self.error, found, t("payments.save_error")) {
+            return None;
+        }
+        let mut body = json!({
+            "name": name,
+            "description": optional(&description),
+            "active": self.active.get_untracked(),
+        });
+        if !secrets.is_empty() {
+            body["secrets"] = json!(secrets);
+        }
+        body["provider"] = json!(provider);
+        Some(Call::new("POST", METHODS, Some(body)))
+    }
+
+    pub async fn submit(self, api: &StoreClient) -> Option<Method> {
+        let call = self.call()?;
+        let declared = self.declared(&self.provider.get_untracked());
+        match call.send::<Method>(api).await {
+            Ok(method) => {
+                self.secrets.try_with_value(|s| {
+                    for input in s.values() {
+                        input.try_set(String::new());
+                    }
+                });
+                Some(method)
+            }
+            Err(err) => {
+                let mut fields = field_errors(&err);
+                let mut shown = vec!["provider", "name", "description"];
+                if err.code() == "unknown_provider" {
+                    fields.insert("provider".into(), t("error.unknown_provider").into());
+                }
+                // The kernel reports every secret under `secrets`, naming the key first.
+                let named = fields.get("secrets").and_then(|message| {
+                    declared
+                        .iter()
+                        .find(|key| message.starts_with(&format!("{key} ")))
+                        .cloned()
+                });
+                if let Some(key) = named {
+                    let message = fields.remove("secrets").unwrap_or_default();
+                    fields.insert(key, message);
+                    shown.push("secrets");
+                }
+                self.errors.try_set(fields);
+                self.error
+                    .try_set(Some(payment_error(&err, t("payments.save_error"), &shown)));
+                None
+            }
+        }
+    }
+
+    fn secret_fields(self, busy: RwSignal<bool>) -> impl IntoView + use<> {
+        move || {
+            self.declared(&self.provider.get())
+                .into_iter()
+                .filter_map(|key| {
+                    let input = self.secret(&key)?;
+                    let mut label = secret_label(&key);
+                    let help = (key == WEBHOOK_SECRET).then(|| {
+                        label = format!("{label} {}", t("payments.optional"));
+                        t("payments.webhook_later")
+                    });
+                    Some(view! {
+                        <div class="stack tight">
+                            <TextField
+                                id=format!("payment-{key}")
+                                label=label
+                                value=input
+                                kind="password"
+                                autocomplete="new-password"
+                                disabled=busy
+                                error=error_for(self.errors, key)
+                            />
+                            {help.map(|help| view! { <p class="eu-label">{help}</p> })}
+                        </div>
+                    })
+                })
+                .collect_view()
+        }
+    }
+
+    pub fn fields(self, busy: RwSignal<bool>) -> impl IntoView + use<> {
+        let err = move |key: &'static str| error_for(self.errors, key);
+        let options: Vec<_> = self.providers.with_value(|list| {
+            list.iter()
+                .map(|p| (p.provider.clone(), p.label.clone()))
+                .collect()
+        });
+        view! {
+            <Banner message=self.error/>
+            <Show when=move || self.name.with(String::is_empty)>
+                <p class="eu-label">{t("payments.help")}</p>
+            </Show>
+            <div class="pair">
+                <Select
+                    id="payment-provider"
+                    label=t("payments.provider")
+                    value=self.provider
+                    options=options
+                    blank=t("payments.choose_provider")
+                    disabled=busy
+                    error=err("provider")
+                />
+                <TextField id="payment-name" label=t("payments.name") value=self.name disabled=busy error=err("name")/>
+            </div>
+            <TextField id="payment-description" label=t("payments.description") value=self.description disabled=busy error=err("description")/>
+            {self.secret_fields(busy)}
+            <Checkbox legend=t("card.status") label=t("payments.active") value=self.active disabled=busy/>
+        }
+    }
+}
+
+fn webhook(method: &Method) -> Option<impl IntoView + use<>> {
+    let url = method.webhook_url.clone()?;
+    Some(view! {
+        <div class="eu-field">
+            <span class="eu-label">{t("payments.webhook_url")}</span>
+            <div class="actions start">
+                <span class="breakable" id="payment-webhook-url">{url.clone()}</span>
+                <CopyButton value=url label=t("payments.copy_url")/>
+            </div>
+        </div>
+    })
+}
+
+/// The read-only values of a payment method.
+pub fn method_details(method: &Method) -> impl IntoView + use<> {
+    let row = |label: &'static str, value: AnyView| {
+        view! { <div><dt class="eu-label">{label}</dt><dd class="breakable">{value}</dd></div> }
+    };
+    view! {
+        <dl class="totals">
+            {row(t("col.name"), method.name.clone().into_any())}
+            {row(t("payments.provider"), method.label.clone().into_any())}
+            {method.description.clone().map(|d| row(t("payments.description_label"), d.into_any()))}
+            {row(t("col.status"), view! { <Badge status=method.status()/> }.into_any())}
+        </dl>
+        {webhook(method)}
+    }
+}
+
+pub fn method_rows(rows: Vec<Method>, href: &dyn Fn(&str) -> String) -> impl IntoView + use<> {
+    let body = rows
+        .into_iter()
+        .map(|method| {
+            let link = href(&format!("{PAGE}?edit={}", encode(&method.id)));
+            view! {
+                <tr>
+                    <td><a class="clamp" href=link>{method.name.clone()}</a></td>
+                    <td><span class="clamp">{method.label.clone()}</span></td>
+                    <td><Badge status=method.status()/></td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! { <Table columns=vec![t("col.name"), t("payments.provider"), t("col.status")]>{body}</Table> }
+}
+
+#[derive(Clone, PartialEq)]
+enum Panel {
+    New,
+    Edit(String),
+}
+
+#[derive(Clone, Copy)]
+struct Payments {
+    api: StoredValue<StoreClient>,
+    nav: StoredValue<RouteCtx>,
+    store: StoredValue<String>,
+    list: Load<Vec<Method>>,
+    panel: Memo<Option<Panel>>,
+    busy: RwSignal<bool>,
+    notice: RwSignal<Option<String>>,
+    /// The panel a finished write opens, which keeps that write's notice.
+    opened: StoredValue<Option<Panel>>,
+}
+
+impl Payments {
+    fn href(self, path: &str) -> String {
+        self.store.with_value(|s| store_href(s, path))
+    }
+
+    fn go(self, panel: Option<Panel>) {
+        let href = match &panel {
+            Some(Panel::Edit(id)) => self.href(&format!("{PAGE}?edit={}", encode(id))),
+            _ => self.href(PAGE),
+        };
+        self.opened.set_value(panel);
+        self.nav.with_value(|ctx| ctx.navigate(href));
+    }
+
+    fn close_button(self) -> impl IntoView {
+        view! {
+            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.go(None))>
+                {t("common.close_form")}
+            </Button>
+        }
+    }
+
+    /// Runs one write at a time. A successful write names the panel to show next.
+    fn run(self, done: String, write: impl Future<Output = Option<Option<Panel>>> + 'static) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.notice.set(None);
+        let current = self.panel.get_untracked();
+        spawn_write(async move {
+            let next = write.await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            if let Some(next) = next {
+                self.notice.set(Some(done));
+                self.list.reload();
+                if self.panel.get_untracked() == current {
+                    self.go(next);
+                }
+            }
+        });
+    }
+
+    fn form(self, providers: Vec<Provider>, method: Option<Method>) -> AnyView {
+        if let Some(method) = method {
+            return view! {
+                {method_details(&method)}
+                <div class="actions">{self.close_button()}</div>
+            }
+            .into_any();
+        }
+        if providers.is_empty() {
+            return view! {
+                <p class="muted">{t("payments.help")}</p>
+                <div class="actions">{self.close_button()}</div>
+            }
+            .into_any();
+        }
+        let form = MethodForm::new(providers);
+        let busy = self.busy;
+        view! {
+            <form
+                class="stack"
+                aria-label=t("payments.add")
+                novalidate
+                on:submit=move |event| {
+                    event.prevent_default();
+                    let api = self.api.get_value();
+                    self.run(saved(t("payments.record")), async move {
+                        let method = form.submit(&api).await?;
+                        // A new webhook URL is shown right away so its signing secret can follow.
+                        Some(method.webhook_url.is_some().then_some(Panel::Edit(method.id)))
+                    });
+                }
+            >
+                {form.fields(busy)}
+                <div class="actions">
+                    {self.close_button()}
+                    <Button submit=true loading=busy>
+                        {move || if busy.get() { t("payments.adding") } else { t("payments.add") }}
+                    </Button>
+                </div>
+            </form>
+        }
+        .into_any()
+    }
+
+    fn panel_view(self, panel: Panel) -> AnyView {
+        match panel {
+            Panel::New => {
+                let setup = load_with(
+                    self.api.get_value(),
+                    |api| async move { providers(&api).await },
+                );
+                view! {
+                    <Card title=t("payments.add")>
+                        {setup.view_as(None, t("payments.providers_loading"), t("payments.providers_error"), move |list: Vec<Provider>| self.form(list, None))}
+                        <Show when=move || !setup.state.with(|s| matches!(s, Some(Ok(_))))>
+                            <div class="actions">{self.close_button()}</div>
+                        </Show>
+                    </Card>
+                }
+                .into_any()
+            }
+            Panel::Edit(id) => {
+                let record = load_with(self.api.get_value(), move |api| {
+                    let id = id.clone();
+                    async move { method(&api, &id).await }
+                });
+                let title = t("payments.record");
+                view! {
+                    <Card title=title>
+                        {record.record_as(t("payments.providers_loading"), t("payments.load_error"), move |(method, list): (Method, Vec<Provider>)| self.form(list, Some(method)))}
+                        <Show when=move || !record.state.with(|s| matches!(s, Some(Ok(_))))>
+                            <div class="actions">{self.close_button()}</div>
+                        </Show>
+                    </Card>
+                }
+                .into_any()
+            }
+        }
+    }
+}
+
+pub fn payments_page(ctx: RouteCtx) -> impl IntoView {
+    let tenant = tenant(&ctx);
+    let writable = can_write(&tenant.permissions);
+    let query = use_query_map();
+    let panel = Memo::new(move |_| {
+        query.with(|q| match q.get("edit").filter(|id| !id.is_empty()) {
+            Some(id) => Some(Panel::Edit(id)),
+            None => (writable && q.get("new").is_some()).then_some(Panel::New),
+        })
+    });
+    let page = Payments {
+        api: StoredValue::new(tenant.api.clone()),
+        nav: StoredValue::new(ctx),
+        store: StoredValue::new(tenant.api.store_id().to_owned()),
+        list: load_with(tenant.api.clone(), |api| async move { methods(&api).await }),
+        panel,
+        busy: RwSignal::new(false),
+        notice: RwSignal::new(None),
+        opened: StoredValue::new(None),
+    };
+    Effect::new(move |_| {
+        let now = panel.get();
+        let kept = page.opened.get_value();
+        page.opened.set_value(None);
+        if now.is_some() && now != kept {
+            page.notice.set(None);
+        }
+    });
+    let href = move |path: &str| page.href(path);
+    let closed = move || panel.with(Option::is_none);
+    let add =
+        move || view! { <LinkButton href=href(&format!("{PAGE}?new")) label=t("payments.add")/> };
+    let shown = header_action(page.list, writable);
+    view! {
+        <div class="stack page">
+            <a href=href("settings") class="back">{t("settings.back")}</a>
+            <Header title=t("payments.title")>
+                {move || (closed() && shown.get()).then(add)}
+            </Header>
+            <Banner message=page.notice tone="success"/>
+            {move || panel.get().map(|panel| page.panel_view(panel))}
+            {page.list.view_as(Some(3), t("payments.loading"), t("payments.error"), move |rows: Vec<Method>| {
+                if rows.is_empty() {
+                    return view! {
+                        <EmptyState heading=t("payments.empty") body=t("payments.empty_body")>
+                            {move || (writable && closed()).then(add)}
+                        </EmptyState>
+                    }
+                    .into_any();
+                }
+                view! {
+                    <p class="eu-label">{items(rows.len())}</p>
+                    {method_rows(rows, &href)}
+                }
+                .into_any()
+            })}
+        </div>
+    }
+}

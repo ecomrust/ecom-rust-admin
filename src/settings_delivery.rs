@@ -408,22 +408,40 @@ impl MethodForm {
 
 pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
-    let delivery = Route::Delivery.allowed(&tenant.permissions);
-    let href = tenant.href(PAGE);
+    let groups: Vec<_> = [
+        (
+            t("settings.selling"),
+            Route::PaymentMethods,
+            crate::settings_payments::PAGE,
+            t("settings.payments"),
+        ),
+        (
+            t("settings.shipping"),
+            Route::Delivery,
+            PAGE,
+            t("delivery.title"),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, route, ..)| route.allowed(&tenant.permissions))
+    .map(|(group, _, path, label)| {
+        let href = tenant.href(path);
+        view! {
+            <Card title=group>
+                <ul class="store-list">
+                    <li><a href=href>{label}</a></li>
+                </ul>
+            </Card>
+        }
+    })
+    .collect();
     view! {
         <div class="stack page">
             <Header title=t("settings.title")/>
-            {if delivery {
-                view! {
-                    <Card title=t("settings.shipping")>
-                        <ul class="store-list">
-                            <li><a href=href>{t("delivery.title")}</a></li>
-                        </ul>
-                    </Card>
-                }
-                .into_any()
-            } else {
+            {if groups.is_empty() {
                 view! { <EmptyState heading=t("settings.empty") body=t("settings.empty_body")/> }.into_any()
+            } else {
+                groups.into_any()
             }}
         </div>
     }
