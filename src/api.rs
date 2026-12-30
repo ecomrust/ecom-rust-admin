@@ -200,6 +200,8 @@ pub struct Product {
     pub category_ids: Vec<String>,
     #[serde(default)]
     pub tax_category_id: Option<String>,
+    #[serde(default)]
+    pub delivery_profile_id: Option<String>,
     pub price: Option<Money>,
     pub updated_at: String,
     #[serde(default)]

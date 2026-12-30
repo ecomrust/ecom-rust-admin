@@ -1,27 +1,33 @@
 use crate::ui::spawn_write;
-use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
+use ecom_dashboard_core::{
+    ClientError, Permissions, RouteCtx, StoreClient, Visibility, new_idempotency_key,
+};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, TextField};
 use leptos::prelude::*;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::api::{self, Call, Category, OptionType, Product};
+use crate::api::{self, Call, Category, OptionType, Product, encode, optional, unsettled};
+use crate::inventory::{invalid, whole};
 use crate::locale::t;
 use crate::product_form::{
     MediaForm, ProductForm, VariantForm, available, combination_count, needs_confirmation,
-    picks_text, stock_count,
+    picks_for, picks_text, stock_count,
 };
 use crate::products::{load_with, tenant};
 use crate::settings_taxes::{self, TaxCategory};
 use crate::ui::{
-    Badge, Banner, Card, Copyable, Field, Fields, Select, error_for, field_errors, write_error,
+    Badge, Banner, Card, Copyable, EmptyState, Field, Fields, Load, Select, error_for,
+    field_errors, known_error, write_error,
 };
 
-const SHOWN: [&str; 9] = [
+const SHOWN: [&str; 10] = [
     "name",
     "slug",
     "description",
     "category_ids",
     "tax_category_id",
+    "delivery_profile_id",
     "sku",
     "price",
     "stock",
@@ -191,11 +197,20 @@ impl Editor {
         let existing = Memo::new(move |_| form.saved.with(Option::is_some));
         let stock = permissions.can("read_stock");
         let upload = self.writable && permissions.can("write_media");
-        let taxes = permissions.can("read_settings").then(|| {
-            load_with(self.api.get_value(), |api| async move {
-                settings_taxes::categories(&api).await
+        let options = {
+            let permissions = permissions.clone();
+            load_with(self.api.get_value(), move |api| {
+                let permissions = permissions.clone();
+                async move { delivery_options(&api, &permissions).await }
+            })
+        };
+        let digital = Memo::new(move |_| {
+            options.state.with(|o| match o {
+                Some(Ok(o)) => form.delivery_profile.with(|id| o.digital(id)),
+                _ => false,
             })
         });
+        let assets = Assets::new(self, digital);
         view! {
             <div class="stack page">
                 <a href=self.href("products") class="back">{t("product.back")}</a>
@@ -273,7 +288,7 @@ impl Editor {
                                         disabled=off
                                         error=error_for(row.errors, "stock")
                                     />
-                                    <Show when=move || row.stock.with(|s| stock_count(s).unwrap_or(0) == 0)>
+                                    <Show when=move || !digital.get() && row.stock.with(|s| stock_count(s).unwrap_or(0) == 0)>
                                         <span class="eu-badge">{t("product.out_of_stock")}</span>
                                     </Show>
                                     {{
@@ -288,20 +303,19 @@ impl Editor {
                                 <a href=self.href("inventory") class="back">{t("product.manage_stock")}</a>
                             })}
                         </Card>
-                        // shortcut: no delivery select, until products carry a delivery profile.
-                        {taxes.map(|taxes| view! {
-                            <Card title=t("card.tax")>
-                                {taxes.view_as(None, t("product.tax_loading"), t("product.tax_error"), move |rows: Vec<TaxCategory>| {
-                                    let current = form.tax_category.get_untracked();
+                        <Card title=t("card.tax")>
+                            {options.view_as(None, t("product.tax_loading"), t("product.tax_error"), move |o: DeliveryOptions| {
+                                let current = form.tax_category.get_untracked();
+                                let profile_error = err("delivery_profile_id");
+                                let offered = o.download.is_some();
+                                let o = StoredValue::new(o);
+                                let taxes = o.with_value(|o| o.taxes.clone()).map(|rows| {
                                     let options: Vec<_> = rows
                                         .into_iter()
                                         .filter(|c| !c.is_default || c.id == current)
                                         .map(|c| (c.id, c.name))
                                         .collect();
                                     view! {
-                                        <Show when=move || form.tax_category.with(String::is_empty)>
-                                            <p class="eu-label">{t("product.tax_help")}</p>
-                                        </Show>
                                         <Select
                                             id="tax-category"
                                             label=t("taxes.category_record")
@@ -312,9 +326,44 @@ impl Editor {
                                             error=err("tax_category_id")
                                         />
                                     }
-                                })}
-                            </Card>
-                        })}
+                                });
+                                view! {
+                                    <Show when=move || form.tax_category.with(String::is_empty) && !digital.get()>
+                                        <p class="eu-label">{t("product.tax_help")}</p>
+                                    </Show>
+                                    <div class="pair">
+                                        {taxes}
+                                        <Field id="delivery-profile" label=t("delivery.title") error=profile_error>
+                                            <select
+                                                class="eu-input"
+                                                id="delivery-profile"
+                                                disabled=off
+                                                aria-invalid=move || profile_error.with(Option::is_some).then_some("true")
+                                                aria-describedby=move || profile_error.with(Option::is_some).then_some("delivery-profile-error")
+                                                on:change=move |event| {
+                                                    let wanted = event_target_value(&event) == "digital";
+                                                    let next = o.with_value(|o| form.saved.with_untracked(|p| {
+                                                        o.choose(wanted, p.as_ref().and_then(|p| p.delivery_profile_id.as_deref()))
+                                                    }));
+                                                    form.delivery_profile.set(next);
+                                                }
+                                            >
+                                                <option value="shipping" prop:selected=move || !digital.get()>{t("product.physical")}</option>
+                                                {offered.then(|| view! {
+                                                    <option value="digital" prop:selected=move || digital.get()>{t("product.digital")}</option>
+                                                })}
+                                            </select>
+                                        </Field>
+                                    </div>
+                                    <Show when=move || digital.get()>
+                                        <p class="eu-label">{t("delivery.digital_note")}</p>
+                                    </Show>
+                                }
+                            })}
+                        </Card>
+                        <Show when=move || digital.get()>
+                            <Card title=t("digital.title")>{assets.view(existing, upload)}</Card>
+                        </Show>
                     </div>
                     <div class="stack">
                         <Card title=t("card.status")>{self.status_card(existing)}</Card>
@@ -801,6 +850,560 @@ impl Editor {
                     </Show>
                 })}
             </li>
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeliveryProfile {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// What the Tax and delivery card offers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliveryOptions {
+    pub taxes: Option<Vec<TaxCategory>>,
+    profiles: Vec<DeliveryProfile>,
+    physical: Option<String>,
+    download: Option<String>,
+}
+
+impl DeliveryOptions {
+    pub fn new(taxes: Option<Vec<TaxCategory>>, profiles: Vec<DeliveryProfile>) -> Self {
+        let first = |kind: &str| {
+            let of = || profiles.iter().filter(|p| p.kind == kind);
+            of().find(|p| p.is_default)
+                .or_else(|| of().next())
+                .map(|p| p.id.clone())
+        };
+        Self {
+            taxes,
+            physical: first("shipping"),
+            download: first("digital"),
+            profiles,
+        }
+    }
+
+    pub fn digital(&self, id: &str) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| p.id == id && p.kind == "digital")
+    }
+
+    /// The profile for a choice, keeping the saved one when it is already of that kind.
+    pub fn choose(&self, digital: bool, saved: Option<&str>) -> String {
+        let saved = saved.unwrap_or_default();
+        if self.digital(saved) == digital {
+            return saved.into();
+        }
+        let next = if digital {
+            &self.download
+        } else {
+            &self.physical
+        };
+        next.clone().unwrap_or_default()
+    }
+}
+
+/// Delivery profiles, with tax categories when the caller may read settings.
+pub async fn delivery_options(
+    api: &StoreClient,
+    permissions: &Permissions,
+) -> Result<DeliveryOptions, ClientError> {
+    let taxes = if permissions.can("read_settings") {
+        Some(settings_taxes::categories(api).await?)
+    } else {
+        None
+    };
+    Ok(DeliveryOptions::new(
+        taxes,
+        api::list(api, "/delivery_profiles").await?,
+    ))
+}
+
+/// The largest download file the kernel stores.
+pub const DIGITAL_MAX_BYTES: u64 = 6 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DigitalAsset {
+    pub id: String,
+    pub variant_id: String,
+    pub filename: String,
+    pub authorized_clicks: Option<i32>,
+}
+
+pub fn assets_path(product: &str) -> String {
+    format!("/products/{}/digital_assets", encode(product))
+}
+
+/// Why a chosen download file cannot be uploaded.
+pub fn file_refusal(size: u64) -> Option<&'static str> {
+    match size {
+        0 => Some(t("digital.empty_file")),
+        size if size > DIGITAL_MAX_BYTES => Some(t("digital.too_large")),
+        _ => None,
+    }
+}
+
+/// A private file uploaded for an asset whose attach may not have finished.
+#[derive(Clone)]
+struct Uploaded {
+    file: String,
+    call: Call,
+    key: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct AssetForm {
+    pub variant: RwSignal<String>,
+    pub limit: RwSignal<String>,
+    pub errors: RwSignal<Fields>,
+    pub error: RwSignal<Option<String>>,
+    uploaded: StoredValue<Option<Uploaded>>,
+}
+
+impl AssetForm {
+    pub fn new() -> Self {
+        Self {
+            variant: RwSignal::new(String::new()),
+            limit: RwSignal::new(String::new()),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+            uploaded: StoredValue::new(None),
+        }
+    }
+
+    /// Forgets an earlier upload once another file is chosen.
+    pub fn chose(self) {
+        self.uploaded.set_value(None);
+    }
+
+    /// The variant and limit of the next asset, or `None` after showing what is wrong.
+    pub fn check(self, size: Option<u64>) -> Option<(String, Option<i32>)> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let variant = self.variant.get_untracked();
+        let typed = self.limit.get_untracked();
+        let mut found = Fields::new();
+        if variant.is_empty() {
+            found.insert("variant_id".into(), t("digital.choose_variant").into());
+        }
+        let refusal = match size {
+            Some(size) => file_refusal(size),
+            None => Some(t("digital.choose_file")),
+        };
+        if let Some(refusal) = refusal {
+            found.insert("file".into(), refusal.into());
+        }
+        let limit = optional(&typed).and_then(|typed| {
+            let limit = whole(typed).filter(|n| (1..=100_000).contains(n));
+            if limit.is_none() {
+                found.insert(
+                    "authorized_clicks".into(),
+                    t("digital.limit_invalid").into(),
+                );
+            }
+            limit
+        });
+        (!invalid(self.errors, self.error, found, t("digital.upload_error")))
+            .then_some((variant, limit))
+    }
+
+    /// Stores the file privately and attaches it to `product`.
+    pub async fn upload(
+        self,
+        api: &StoreClient,
+        product: &str,
+        (variant, limit): (String, Option<i32>),
+        (filename, content_type, bytes): (&str, &str, &[u8]),
+    ) -> bool {
+        let held = self.uploaded.try_get_value().flatten();
+        let file = match &held {
+            Some(held) => held.file.clone(),
+            None => {
+                #[derive(Deserialize)]
+                struct File {
+                    id: String,
+                }
+                match api
+                    .upload_with_visibility::<File>(
+                        Visibility::Private,
+                        filename,
+                        content_type,
+                        bytes,
+                    )
+                    .await
+                {
+                    Ok(file) => file.id,
+                    Err(err) => {
+                        let mut fields = Fields::new();
+                        if err.status() == Some(413) || err.code() == "file_too_large" {
+                            fields.insert("file".into(), t("digital.too_large").into());
+                        }
+                        self.errors.try_set(fields);
+                        self.error.try_set(Some(known_error(
+                            &err,
+                            &[],
+                            t("digital.upload_error"),
+                            &[],
+                        )));
+                        return false;
+                    }
+                }
+            }
+        };
+        let call = Call::new(
+            "POST",
+            assets_path(product),
+            Some(json!({ "variant_id": variant, "file_token": file, "authorized_clicks": limit })),
+        );
+        let key = match held {
+            Some(held) if held.call == call => held.key,
+            _ => new_idempotency_key(),
+        };
+        let result = api
+            .request_with_key::<DigitalAsset>(call.method, &call.path, call.body.clone(), &key)
+            .await;
+        match result {
+            Ok(_) => {
+                self.uploaded.try_set_value(None);
+                self.limit.try_set(String::new());
+                true
+            }
+            Err(err) => {
+                let keep = match err.code() {
+                    "upload_not_found" | "attachment_must_be_private" | "file_too_large" => None,
+                    _ => {
+                        let open = unsettled(&err) || matches!(err.status(), Some(401 | 403 | 429));
+                        Some(Uploaded {
+                            file,
+                            call,
+                            key: if open { key } else { new_idempotency_key() },
+                        })
+                    }
+                };
+                self.uploaded.try_set_value(keep);
+                self.errors.try_set(field_errors(&err));
+                self.error.try_set(Some(known_error(
+                    &err,
+                    &[],
+                    t("digital.upload_error"),
+                    &["variant_id", "authorized_clicks"],
+                )));
+                false
+            }
+        }
+    }
+}
+
+impl Default for AssetForm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Removes an asset. One already gone counts as removed.
+pub async fn remove_asset(api: &StoreClient, product: &str, asset: &str) -> Result<(), String> {
+    let path = format!("{}/{}", assets_path(product), encode(asset));
+    match Call::new("DELETE", path, None).send::<Value>(api).await {
+        Err(err) if err.code() != "not_found" => {
+            Err(known_error(&err, &[], t("digital.remove_error"), &[]))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The saved variants a download file can belong to.
+pub fn asset_variants(form: ProductForm) -> Vec<(String, String)> {
+    form.option_types.with_value(|types| {
+        form.variants.with(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    row.saved.with(|saved| {
+                        let v = saved.as_ref()?;
+                        let mut name = picks_text(types, &picks_for(types, &v.option_value_ids));
+                        if name.is_empty() {
+                            name = if index == 0 {
+                                t("product.default_variant").into()
+                            } else {
+                                format!("{} {}", t("product.variant"), index + 1)
+                            };
+                        }
+                        Some((v.id.clone(), name))
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+/// The Digital assets card, kept outside the card so toggling delivery keeps its state.
+#[derive(Clone, Copy)]
+struct Assets {
+    editor: Editor,
+    list: Load<Vec<DigitalAsset>>,
+    form: AssetForm,
+    uploading: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+    removing: StoredValue<String>,
+    confirm: RwSignal<bool>,
+}
+
+impl Assets {
+    fn new(editor: Editor, digital: Memo<bool>) -> Self {
+        let form = editor.form;
+        let api = editor.api.get_value();
+        // Reloads when the product is saved or its saved variants change.
+        let product = Memo::new(move |_| form.saved.with(|p| p.as_ref().map(|p| p.id.clone())));
+        let variants = Memo::new(move |_| {
+            asset_variants(form)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        });
+        let assets = AssetForm::new();
+        Effect::new(move |_| {
+            let ids = variants.get();
+            if !assets.variant.with_untracked(|v| ids.contains(v)) {
+                assets
+                    .variant
+                    .set(ids.into_iter().next().unwrap_or_default());
+            }
+        });
+        let list = Load::new(move || {
+            let (api, product) = (api.clone(), product.get().filter(|_| digital.get()));
+            variants.track();
+            async move {
+                match product {
+                    Some(id) => api::list::<DigitalAsset>(&api, &assets_path(&id)).await,
+                    None => Ok(Vec::new()),
+                }
+            }
+        });
+        Self {
+            editor,
+            list,
+            form: assets,
+            uploading: RwSignal::new(false),
+            error: RwSignal::new(None),
+            notice: RwSignal::new(None),
+            removing: StoredValue::new(String::new()),
+            confirm: RwSignal::new(false),
+        }
+    }
+
+    /// Runs one asset write, then shows the assets as they now are.
+    fn run(self, done: &'static str, write: impl Future<Output = bool> + 'static) {
+        let busy = self.editor.busy;
+        let Some(product) = self.editor.form.id() else {
+            return;
+        };
+        busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
+        let api = self.editor.api.get_value();
+        spawn_write(async move {
+            let ok = write.await;
+            let now = api::list::<DigitalAsset>(&api, &assets_path(&product)).await;
+            if busy.is_disposed() {
+                return;
+            }
+            busy.set(false);
+            self.uploading.set(false);
+            if ok {
+                self.notice.set(Some(done.into()));
+            }
+            self.list.replace(now);
+        });
+    }
+
+    fn view(self, existing: Memo<bool>, upload: bool) -> impl IntoView + use<> {
+        let editor = self.editor;
+        let busy = editor.busy;
+        let form = self.form;
+        let input = NodeRef::<leptos::html::Input>::new();
+        // A rebuilt card has an empty file input.
+        form.chose();
+        let file_error = error_for(form.errors, "file");
+        let send = move || {
+            if busy.get_untracked() || !editor.writable {
+                return;
+            }
+            let Some(product) = editor.form.id() else {
+                return;
+            };
+            let file = input
+                .get_untracked()
+                .and_then(|i| i.files())
+                .and_then(|f| f.get(0));
+            let Some(target) = form.check(file.as_ref().map(|f| f.size() as u64)) else {
+                return;
+            };
+            let Some(file) = file else { return };
+            let api = editor.api.get_value();
+            self.uploading.set(true);
+            self.run(t("digital.added"), async move {
+                let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await
+                else {
+                    form.errors.try_set(Fields::from([(
+                        "file".into(),
+                        t("media.unreadable").into(),
+                    )]));
+                    form.error.try_set(Some(t("digital.upload_error").into()));
+                    return false;
+                };
+                let bytes = web_sys::js_sys::Uint8Array::new(&buffer).to_vec();
+                let ok = form
+                    .upload(
+                        &api,
+                        &product,
+                        target,
+                        (&file.name(), &file.type_(), &bytes),
+                    )
+                    .await;
+                if ok && let Some(input) = input.try_get_untracked().flatten() {
+                    input.set_value("");
+                }
+                ok
+            });
+        };
+        let on_remove = Callback::new(move |()| {
+            let Some(product) = editor.form.id() else {
+                return;
+            };
+            if busy.get_untracked() || !editor.writable {
+                return;
+            }
+            let (api, asset) = (editor.api.get_value(), self.removing.get_value());
+            self.run(t("digital.removed"), async move {
+                match remove_asset(&api, &product, &asset).await {
+                    Ok(()) => true,
+                    Err(message) => {
+                        self.error.try_set(Some(message));
+                        false
+                    }
+                }
+            });
+        });
+        let variant_error = error_for(form.errors, "variant_id");
+        let variants = Memo::new(move |_| asset_variants(editor.form));
+        view! {
+            <Show
+                when=move || existing.get()
+                fallback=|| view! { <p class="eu-label">{t("digital.after_save")}</p> }
+            >
+                <Banner message=self.error/>
+                <Banner message=self.notice tone="success"/>
+                {self.list.view_as(None, t("digital.loading"), t("digital.error"), move |rows: Vec<DigitalAsset>| {
+                    if rows.is_empty() {
+                        return view! { <EmptyState heading=t("digital.empty") body=t("digital.empty_body")/> }.into_any();
+                    }
+                    view! {
+                        <ul class="variant-list">
+                            {rows.into_iter().map(|asset| {
+                                let id = StoredValue::new(asset.id);
+                                let variant = asset.variant_id;
+                                let name = move || variants.with(|all| {
+                                    all.iter().find(|(v, _)| *v == variant).map_or_else(|| t("options.none").to_owned(), |(_, n)| n.clone())
+                                });
+                                let limit = asset.authorized_clicks.map_or_else(|| t("digital.unlimited").to_owned(), |n| n.to_string());
+                                view! {
+                                    <li class="variant" aria-label=asset.filename.clone()>
+                                        <strong class="breakable">{asset.filename.clone()}</strong>
+                                        <div class="checks">
+                                            <div class="line"><span class="eu-label">{t("product.variant")}</span><span class="breakable">{name}</span></div>
+                                            <div class="line"><span class="eu-label">{t("digital.limit")}</span><span class="num">{limit}</span></div>
+                                        </div>
+                                        {editor.writable.then(|| view! {
+                                            <div class="actions">
+                                                <Button
+                                                    variant=ButtonVariant::Destructive
+                                                    disabled=busy
+                                                    on_click=Callback::new(move |_| {
+                                                        self.removing.set_value(id.get_value());
+                                                        self.confirm.set(true);
+                                                    })
+                                                >
+                                                    {t("digital.remove")}
+                                                </Button>
+                                            </div>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }
+                    .into_any()
+                })}
+                {upload.then(|| view! {
+                    <form
+                        class="stack divider"
+                        aria-label=t("digital.upload")
+                        novalidate
+                        on:submit=move |event| {
+                            event.prevent_default();
+                            send();
+                        }
+                    >
+                        <Banner message=form.error/>
+                        <p class="eu-label">{t("digital.help")}</p>
+                        <div class="pair">
+                            <Field id="digital-variant" label=t("product.variant") error=variant_error>
+                                <select
+                                    class="eu-input"
+                                    id="digital-variant"
+                                    aria-invalid=move || variant_error.with(Option::is_some).then_some("true")
+                                    aria-describedby=move || variant_error.with(Option::is_some).then_some("digital-variant-error")
+                                    on:change=move |event| form.variant.set(event_target_value(&event))
+                                >
+                                    {move || variants.get().into_iter().map(|(id, name)| {
+                                        let own = id.clone();
+                                        view! { <option value=id prop:selected=move || form.variant.with(|v| *v == own)>{name}</option> }
+                                    }).collect_view()}
+                                </select>
+                            </Field>
+                            <TextField
+                                id="digital-limit"
+                                label=t("digital.limit_optional")
+                                value=form.limit
+                                error=error_for(form.errors, "authorized_clicks")
+                            />
+                        </div>
+                        <Field id="digital-file" label=t("digital.file") error=file_error>
+                            <input
+                                class="eu-input"
+                                id="digital-file"
+                                type="file"
+                                node_ref=input
+                                aria-invalid=move || file_error.with(Option::is_some).then_some("true")
+                                aria-describedby=move || file_error.with(Option::is_some).then_some("digital-file-error")
+                                on:change=move |_| form.chose()
+                            />
+                        </Field>
+                        <div class="actions start">
+                            <Button variant=ButtonVariant::Outline submit=true disabled=busy loading=self.uploading>
+                                {move || if self.uploading.get() { t("digital.uploading") } else { t("digital.upload") }}
+                            </Button>
+                        </div>
+                    </form>
+                })}
+                {editor.writable.then(|| view! {
+                    <ConfirmDialog
+                        open=self.confirm
+                        title=t("digital.remove")
+                        message=t("digital.remove_confirm")
+                        confirm_label=t("digital.remove")
+                        dismiss_label=t("digital.keep")
+                        destructive=true
+                        on_confirm=on_remove
+                    />
+                })}
+            </Show>
         }
     }
 }

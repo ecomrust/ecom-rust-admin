@@ -282,6 +282,26 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         })
     });
     let panel = RwSignal::new(None);
+    let downloads = Downloads {
+        api,
+        paying: panel,
+        order: order_id,
+        detail,
+        list: {
+            let id = id.clone();
+            load_with(tenant.api.clone(), move |api| {
+                let path = downloads_path(&id);
+                async move { api::list::<Download>(&api, &path).await }
+            })
+        },
+        shipped: None,
+        writable: tenant.permissions.can("write_orders"),
+        busy,
+        doing: RwSignal::new(None),
+        order_error: error,
+        error: RwSignal::new(None),
+        notice: RwSignal::new(None),
+    };
     let mut billing = paid.map(|list| Billing {
         refunds: returned,
         balance: {
@@ -312,6 +332,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         error: RwSignal::new(None),
         notice: RwSignal::new(None),
         others: None,
+        downloads,
     });
     let shipping = tenant.permissions.can("read_fulfillments").then(|| {
         let permissions = tenant.permissions.clone();
@@ -338,10 +359,18 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
             billing,
+            downloads,
         }
     });
     if let (Some(billing), Some(shipping)) = (billing.as_mut(), shipping) {
         billing.others = Some((shipping.error, shipping.notice, shipping.panel));
+    }
+    let downloads = Downloads {
+        shipped: shipping.map(|s| (s.list, s.panel)),
+        ..downloads
+    };
+    if let Some(billing) = billing.as_mut() {
+        billing.downloads = downloads;
     }
     let billing = billing;
     let back = tenant.href("orders");
@@ -359,6 +388,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         if let Some(billing) = billing {
             billing.clear();
         }
+        downloads.clear();
         let (api, id) = (api.get_value(), order_id.get_value());
         spawn_write(async move {
             let result = cancel(&api, &id).await;
@@ -391,10 +421,18 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
             } else {
                 (None, None)
             };
+            let links = if result.is_ok() || refused {
+                Some(downloads.fetch(&api, &id).await)
+            } else {
+                None
+            };
             if busy.is_disposed() {
                 return;
             }
             busy.set(false);
+            if let Some(links) = links {
+                downloads.show(links);
+            }
             if let (Some(shipping), Some(shipped)) = (shipping, shipped) {
                 shipping.panel.set(None);
                 shipping.list.replace(shipped);
@@ -487,6 +525,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                         <Table columns=vec![t("order.item"), t("col.price"), t("order.quantity"), t("order.amount")]>{lines}</Table>
                     </Card>
                     {card}
+                    {downloads.card(context.timezone.clone())}
                     <div class="pair wide">
                         <Card title=t("order.totals")>{totals}</Card>
                         {billing.map(|billing| billing.card(order.payment_status.clone(), unsettled))}
@@ -1019,6 +1058,7 @@ struct Shipping {
     error: RwSignal<Option<String>>,
     notice: RwSignal<Option<String>>,
     billing: Option<Billing>,
+    downloads: Downloads,
 }
 
 impl Shipping {
@@ -1056,6 +1096,7 @@ impl Shipping {
         }
         self.error.set(None);
         self.notice.set(None);
+        self.downloads.clear();
         let (api, order) = (self.api.get_value(), self.order.get_value());
         spawn_write(async move {
             let result = call.send::<Fulfillment>(&api).await;
@@ -1067,7 +1108,8 @@ impl Shipping {
                 let now = reread_order(&api, &order).await;
                 let list =
                     api::list::<Fulfillment>(&api, &format!("/orders/{order}/fulfillments")).await;
-                Some((now, list))
+                let links = self.downloads.fetch(&api, &order).await;
+                Some((now, list, links))
             } else {
                 None
             };
@@ -1086,7 +1128,8 @@ impl Shipping {
                     _ => self.error.set(Some(fulfillment_error(&err, banner, &[]))),
                 },
             }
-            if let Some((fresh, list)) = fresh {
+            if let Some((fresh, list, links)) = fresh {
+                self.downloads.show(links);
                 self.panel.set(None);
                 self.list.replace(list);
                 show_order(self.detail, fresh);
@@ -1290,7 +1333,9 @@ impl Shipping {
                     let path = format!("/orders/{}/fulfillments", encode(&order));
                     let lists = async {
                         let list = api::list::<Fulfillment>(&api, &path).await;
+                        let links = self.downloads.fetch(&api, &order).await;
                         move || {
+                            self.downloads.show(links);
                             self.error.set(Some(t("error.fulfillment_changed").into()));
                             self.list.replace(list);
                         }
@@ -1720,6 +1765,7 @@ struct Billing {
         RwSignal<Option<String>>,
         RwSignal<Option<FulfillmentPanel>>,
     )>,
+    downloads: Downloads,
 }
 
 impl Billing {
@@ -1755,6 +1801,7 @@ impl Billing {
         self.doing.set(Some((action, payment.clone())));
         self.order_error.set(None);
         self.clear();
+        self.downloads.clear();
         if let Some((error, notice, panel)) = self.others {
             error.set(None);
             notice.set(None);
@@ -1765,6 +1812,16 @@ impl Billing {
         let call = action.call(&order, &payment, amount);
         spawn_write(async move {
             let result = self.retries.send::<Settled>(&api, call).await;
+            let captured = action == PaymentAction::Capture
+                && result
+                    .as_ref()
+                    .is_ok_and(|done| done.status == "completed" && !done.outcome_unknown);
+            let shipped = if captured {
+                self.downloads.await_delivery(&api, &order).await
+            } else {
+                None
+            };
+            let links = self.downloads.fetch(&api, &order).await;
             let fresh = reread_order(&api, &order).await;
             let now = api::list::<Payment>(&api, &format!("/orders/{order}/payments")).await;
             let refunded = match self.refunds {
@@ -1803,6 +1860,10 @@ impl Billing {
                 self.panel.set(None);
             }
             self.list.replace(now);
+            self.downloads.show(links);
+            if let (Some((list, _)), Some(shipped)) = (self.downloads.shipped, shipped) {
+                list.replace(shipped);
+            }
             if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
                 refunds.replace(refunded);
             }
@@ -1999,7 +2060,9 @@ impl Billing {
                             Some(_) => Some(api::list::<Refund>(&api, &path("refunds")).await),
                             None => None,
                         };
+                        let links = self.downloads.fetch(&api, &order).await;
                         move || {
+                            self.downloads.show(links);
                             self.error.set(Some(t("error.payment_changed").into()));
                             self.list.replace(now);
                             if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
@@ -2133,4 +2196,296 @@ pub fn refund_rows(rows: Vec<Refund>, timezone: &str) -> impl IntoView + use<> {
         })
         .collect_view();
     view! { <Table columns=vec![t("order.amount"), t("col.status"), t("refund.date")]>{body}</Table> }
+}
+
+/// A download link issued for an order line. Its token is left out on purpose.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Download {
+    pub id: String,
+    pub filename: String,
+    pub access_counter: i32,
+    pub authorized_clicks: Option<i64>,
+    pub expires_at: Option<String>,
+    pub expired: bool,
+    pub access_limit_exceeded: bool,
+    pub authorizable: bool,
+}
+
+impl Download {
+    pub fn used(&self) -> String {
+        match self.authorized_clicks {
+            Some(limit) => format!("{} / {limit}", self.access_counter),
+            None => self.access_counter.to_string(),
+        }
+    }
+
+    pub fn state(&self) -> &'static str {
+        if self.authorizable {
+            "active"
+        } else if self.expired {
+            "expired"
+        } else if self.access_limit_exceeded {
+            "limit reached"
+        } else {
+            "unavailable"
+        }
+    }
+}
+
+pub fn downloads_path(order: &str) -> String {
+    format!("/digital_links?filter[order_id][eq]={}", encode(order))
+}
+
+pub async fn reset_download(api: &StoreClient, id: &str) -> Result<Download, String> {
+    Call::new("POST", format!("/digital_links/{}/reset", encode(id)), None)
+        .send(api)
+        .await
+        .map_err(|err| {
+            known_error(
+                &err,
+                &[("not_found", t("downloads.gone"))],
+                t("downloads.reset_error"),
+                &[],
+            )
+        })
+}
+
+fn is_digital(f: &Fulfillment) -> bool {
+    f.fulfillment_type == "digital"
+}
+
+/// Whether an order has digital items, judged from its fulfillments and download links.
+pub fn has_downloads(
+    shipped: Option<&Result<Vec<Fulfillment>, ClientError>>,
+    links: Option<&Result<Vec<Download>, ClientError>>,
+) -> bool {
+    let issued = matches!(links, Some(Ok(links)) if !links.is_empty());
+    match shipped {
+        Some(Ok(list)) => issued || list.iter().any(is_digital),
+        // Without fulfillments, only the links themselves say whether there are downloads.
+        _ => issued || matches!(links, Some(Err(_))),
+    }
+}
+
+/// The read-only values of a download link.
+pub fn download_summary(link: &Download, timezone: &str) -> impl IntoView + use<> {
+    let expires = link
+        .expires_at
+        .as_deref()
+        .map_or_else(|| t("downloads.never").to_owned(), |at| date(at, timezone));
+    view! {
+        <div class="actions start">
+            <strong class="breakable">{link.filename.clone()}</strong>
+            <Badge status=link.state()/>
+        </div>
+        <div class="checks">
+            <div class="line"><span class="eu-label">{t("downloads.used")}</span><span class="num">{link.used()}</span></div>
+            <div class="line"><span class="eu-label">{t("downloads.expires")}</span><span class="num">{expires}</span></div>
+        </div>
+    }
+}
+
+async fn pause(ms: u64) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let state = Rc::new(RefCell::new((false, None::<std::task::Waker>)));
+    let timer = state.clone();
+    set_timeout(
+        move || {
+            let mut timer = timer.borrow_mut();
+            timer.0 = true;
+            if let Some(waker) = timer.1.take() {
+                waker.wake();
+            }
+        },
+        std::time::Duration::from_millis(ms),
+    );
+    std::future::poll_fn(|cx| {
+        let mut state = state.borrow_mut();
+        if state.0 {
+            std::task::Poll::Ready(())
+        } else {
+            state.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct Downloads {
+    api: StoredValue<StoreClient>,
+    order: StoredValue<String>,
+    detail: Load<(Context, Order)>,
+    list: Load<Vec<Download>>,
+    shipped: Option<(Load<Vec<Fulfillment>>, RwSignal<Option<FulfillmentPanel>>)>,
+    paying: RwSignal<Option<PaymentPanel>>,
+    writable: bool,
+    busy: RwSignal<bool>,
+    doing: RwSignal<Option<String>>,
+    order_error: RwSignal<Option<String>>,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+}
+
+impl Downloads {
+    fn clear(self) {
+        self.error.try_set(None);
+        self.notice.try_set(None);
+    }
+
+    /// Reads the links again for a write on this page.
+    async fn fetch(self, api: &StoreClient, order: &str) -> Result<Vec<Download>, ClientError> {
+        api::list(api, &downloads_path(order)).await
+    }
+
+    fn show(self, links: Result<Vec<Download>, ClientError>) {
+        self.list.replace(links);
+    }
+
+    /// Waits briefly for the kernel to deliver digital items after a capture.
+    async fn await_delivery(
+        self,
+        api: &StoreClient,
+        order: &str,
+    ) -> Option<Result<Vec<Fulfillment>, ClientError>> {
+        let (list, _) = self.shipped?;
+        let waiting = |list: &[Fulfillment]| list.iter().any(|f| is_digital(f) && f.open());
+        let pending = list
+            .state
+            .try_with_untracked(|s| matches!(s, Some(Ok(list)) if waiting(list)))
+            .unwrap_or(false);
+        if !pending {
+            return None;
+        }
+        let path = format!("/orders/{}/fulfillments", encode(order));
+        let mut now = api::list::<Fulfillment>(api, &path).await;
+        for _ in 0..8 {
+            if !now.as_ref().is_ok_and(|list| waiting(list)) || self.busy.is_disposed() {
+                break;
+            }
+            pause(500).await;
+            now = api::list::<Fulfillment>(api, &path).await;
+        }
+        Some(now)
+    }
+
+    fn reset(self, id: String) {
+        if self.busy.get_untracked() || !self.writable {
+            return;
+        }
+        self.busy.set(true);
+        self.doing.set(Some(id.clone()));
+        self.order_error.set(None);
+        self.clear();
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        spawn_write(async move {
+            let result = reset_download(&api, &id).await;
+            let links = self.fetch(&api, &order).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            self.doing.set(None);
+            match result {
+                Ok(_) => self.notice.set(Some(t("downloads.reset_done").into())),
+                Err(message) => self.error.set(Some(message)),
+            }
+            self.show(links);
+        });
+    }
+
+    fn refresh(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.clear();
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        // Refreshing the order would reset what was typed in another form.
+        self.paying.set(None);
+        if let Some((_, panel)) = self.shipped {
+            panel.set(None);
+        }
+        self.busy.set(true);
+        spawn_write(async move {
+            let lists = async {
+                let shipped = match self.shipped {
+                    Some((list, _)) => {
+                        let path = format!("/orders/{}/fulfillments", encode(&order));
+                        Some((list, api::list::<Fulfillment>(&api, &path).await))
+                    }
+                    None => None,
+                };
+                let links = self.fetch(&api, &order).await;
+                move || {
+                    if let Some((list, shipped)) = shipped {
+                        list.replace(shipped);
+                    }
+                    self.show(links);
+                }
+            };
+            resync(&api, &order, self.busy, self.detail, lists).await;
+        });
+    }
+
+    fn card(self, timezone: String) -> impl IntoView + use<> {
+        let timezone = StoredValue::new(timezone);
+        let shown = Memo::new(move |_| {
+            self.list.state.with(|links| match self.shipped {
+                Some((list, _)) => list.state.with(|shipped| match shipped {
+                    None => matches!(links, Some(Ok(links)) if !links.is_empty()),
+                    Some(shipped) => has_downloads(Some(shipped), links.as_ref()),
+                }),
+                None => has_downloads(None, links.as_ref()),
+            })
+        });
+        let busy = self.busy;
+        move || {
+            shown.get().then(|| view! {
+                <Card title=t("downloads.title")>
+                    <Banner message=self.error/>
+                    <Banner message=self.notice tone="success"/>
+                    {self.list.view_as(None, t("downloads.loading"), t("downloads.error"), move |links: Vec<Download>| {
+                        if links.is_empty() {
+                            return view! {
+                                <EmptyState heading=t("downloads.empty") body=t("downloads.empty_body")>
+                                    <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| self.refresh())>
+                                        {t("downloads.refresh")}
+                                    </Button>
+                                </EmptyState>
+                            }
+                            .into_any();
+                        }
+                        view! {
+                            <ul class="variant-list">
+                                {links.into_iter().map(|link| {
+                                    let summary = timezone.with_value(|tz| download_summary(&link, tz));
+                                    let id = StoredValue::new(link.id);
+                                    let doing = Signal::derive(move || self.doing.with(|d| id.with_value(|id| d.as_ref() == Some(id))));
+                                    view! {
+                                        <li class="variant" aria-label=link.filename>
+                                            {summary}
+                                            {self.writable.then(|| view! {
+                                                <div class="actions">
+                                                    <Button
+                                                        variant=ButtonVariant::Outline
+                                                        disabled=busy
+                                                        loading=doing
+                                                        on_click=Callback::new(move |_| self.reset(id.get_value()))
+                                                    >
+                                                        {move || if doing.get() { t("downloads.resetting") } else { t("downloads.reset") }}
+                                                    </Button>
+                                                </div>
+                                            })}
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }
+                        .into_any()
+                    })}
+                </Card>
+            })
+        }
+    }
 }
