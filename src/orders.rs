@@ -3136,9 +3136,7 @@ impl Returns {
                 .await?;
                 let returns = api::list::<OrderReturn>(&api, &returns_path(&order)).await?;
                 let reasons = if reads_reasons {
-                    api::list::<ReturnReason>(&api, "/return_reasons")
-                        .await
-                        .unwrap_or_default()
+                    api::list::<ReturnReason>(&api, "/return_reasons").await?
                 } else {
                     Vec::new()
                 };

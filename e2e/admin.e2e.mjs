@@ -3270,8 +3270,20 @@ async function returnsFlow({ store, base, shopper }) {
   await page.intercepting(null);
   await page.click("Close form");
 
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/return_reasons")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await page.see("Retry load");
+  assert.equal((await page.text()).includes("Reason (optional)"), false);
+  await checkLayouts("return-reason-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+
   await page.click("Create return", card);
   await page.see("Choose the shipped items and quantities coming back.");
+  await page.see("Reason (optional)");
   await checkLayouts("return-create", { mobile: true });
   const qty = `#return-qty-${(await api("GET", `/admin/orders/${order.id}/fulfillments`, staff)).data[0].items[0].id}`;
   await page.fill(qty, "9");
