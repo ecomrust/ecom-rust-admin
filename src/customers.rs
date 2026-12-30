@@ -274,7 +274,8 @@ impl CustomerForm {
     pub async fn save(self, api: &StoreClient) -> Result<Customer, Option<Customer>> {
         let call = self.call().ok_or(None)?;
         if call.body == Some(json!({})) {
-            return self.editing.get_value().ok_or(None);
+            // A retry with nothing left to send must show the customer as the kernel holds it now.
+            return api.get::<Customer>(&call.path).await.map_err(|_| None);
         }
         let err = match call.send::<Customer>(api).await {
             Ok(next) => return Ok(next),
