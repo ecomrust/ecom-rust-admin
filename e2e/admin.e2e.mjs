@@ -3205,6 +3205,10 @@ async function csvImportExport({ store, base }) {
   await page.upload("#import-file", badCsv);
   await page.click("Upload CSV");
   await page.see("Choose a .csv file.");
+  assert.equal(
+    (await page.text()).includes("Could not upload this CSV. Check that the file is UTF-8 with one header row and try again."),
+    false,
+  );
   await page.upload("#import-file", productsCsv);
   await page.click("Download template");
   await page.click("Upload CSV");
@@ -3226,6 +3230,7 @@ async function csvImportExport({ store, base }) {
   await page.see("Retry failed rows");
   await page.click("Failed");
   await page.see("Failed");
+  await page.see("email is invalid");
   await checkLayouts("csv-failed-rows", { desktop: true });
 
   await page.goto(`${base}/products`);

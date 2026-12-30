@@ -452,20 +452,14 @@ pub fn customers_page(ctx: RouteCtx) -> impl IntoView {
             <Header title=t("customers.title")>
                 {move || (shown.get() && !creating.get()).then(create)}
             </Header>
-            {move || {
-                (!creating.get()).then(|| {
-                    view! {
-                        <ListCsvActions
-                            api=api.get_value()
-                            kind="customers"
-                            write=writable
-                            read=true
-                            href=href("settings/imports?import=new&kind=customers")
-                            search=search
-                        />
-                    }
-                })
-            }}
+            <ListCsvActions
+                api=api.get_value()
+                kind="customers"
+                write=writable
+                read=true
+                href=href("settings/imports?import=new&kind=customers")
+                search=search
+            />
             <Banner message=notice tone="success"/>
             {form_view}
             <form

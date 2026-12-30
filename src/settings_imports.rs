@@ -291,6 +291,8 @@ pub async fn open_download(api: &StoreClient, path: &str) -> Result<(), ClientEr
 }
 
 /// Uploads one CSV and opens the import that waits for mapping.
+/// A newly chosen file replaces any held upload. The held id is reused only
+/// when the file input is empty.
 pub async fn start_import(
     api: &StoreClient,
     retries: Retries,
@@ -300,22 +302,23 @@ pub async fn start_import(
     bytes: &[u8],
     held: Option<String>,
 ) -> Result<(Import, String), (ClientError, Option<String>)> {
-    let file_id = match held {
-        Some(id) => id,
-        None => {
-            let kind_type = if content_type.is_empty() {
-                "text/csv"
-            } else {
-                content_type
-            };
-            match api
-                .upload_to::<Uploaded>("/imports/upload", filename, kind_type, bytes)
-                .await
-            {
-                Ok(file) => file.id,
-                Err(err) => return Err((err, None)),
-            }
+    let file_id = if !filename.is_empty() {
+        let kind_type = if content_type.is_empty() {
+            "text/csv"
+        } else {
+            content_type
+        };
+        match api
+            .upload_to::<Uploaded>("/imports/upload", filename, kind_type, bytes)
+            .await
+        {
+            Ok(file) => file.id,
+            Err(err) => return Err((err, None)),
         }
+    } else if let Some(id) = held {
+        id
+    } else {
+        return Err((ClientError::Decode("csv file is required".into()), None));
     };
     let call = Call::new(
         "POST",
@@ -728,7 +731,7 @@ fn upload_panel(
                     }
                     if !found.is_empty() {
                         errors.set(found);
-                        error.set(Some(t("imports.upload_error").into()));
+                        error.set(None);
                         return;
                     }
                     busy.set(true);
@@ -743,9 +746,10 @@ fn upload_panel(
                                     "file".into(),
                                     t("imports.unreadable").into(),
                                 )]));
-                                error.try_set(Some(t("imports.upload_error").into()));
+                                error.try_set(None);
                                 return;
                             };
+                            held.try_set_value(None);
                             (
                                 file.name(),
                                 file.type_(),
@@ -810,7 +814,7 @@ fn upload_panel(
                     <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(template)>
                         {t("imports.template")}
                     </Button>
-                    <Button variant=ButtonVariant::Outline submit=true loading=busy>
+                    <Button submit=true loading=busy>
                         {move || if busy.get() { t("imports.uploading") } else { t("imports.upload") }}
                     </Button>
                 </div>
@@ -881,8 +885,8 @@ fn import_detail(
                     .await
                 {
                     detail.replace(Ok(next));
-                    tick.try_update(|n| *n += 1);
                 }
+                tick.try_update(|n| *n += 1);
             });
         }
         if import.finished() {
@@ -1170,17 +1174,33 @@ fn mapping_form(
     }
 }
 
+pub fn row_error(errors: Option<&Value>) -> String {
+    let Some(errors) = errors else {
+        return String::new();
+    };
+    let message = errors
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let field = errors
+        .get("field")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match (field.is_empty(), message.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => message.to_owned(),
+        (false, true) => field.to_owned(),
+        (false, false) => format!("{field} {message}"),
+    }
+}
+
 fn row_table(rows: Vec<ImportRow>) -> impl IntoView {
     let body = rows
         .into_iter()
         .map(|row| {
-            let error = row
-                .errors
-                .as_ref()
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let error = row_error(row.errors.as_ref());
             view! {
                 <tr>
                     <td class="num">{row.row_number}</td>
@@ -1302,8 +1322,8 @@ fn export_detail(
                     .await
                 {
                     detail.replace(Ok(next));
-                    tick.try_update(|n| *n += 1);
                 }
+                tick.try_update(|n| *n += 1);
             });
         }
     });

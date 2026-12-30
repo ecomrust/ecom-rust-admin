@@ -124,9 +124,9 @@ fn product_csv_uploads_then_opens_mapping() {
                 &api,
                 retries,
                 "products",
-                "catalog.csv",
-                "text/csv",
-                b"slug,price\n",
+                "",
+                "",
+                b"",
                 Some("f1".into()),
             ))
             .is_err()
@@ -135,9 +135,9 @@ fn product_csv_uploads_then_opens_mapping() {
             &api,
             retries,
             "products",
-            "catalog.csv",
-            "text/csv",
-            b"slug,price\n",
+            "",
+            "",
+            b"",
             Some("f1".into()),
         ))
         .unwrap();
@@ -153,7 +153,52 @@ fn product_csv_uploads_then_opens_mapping() {
             posts[1].header("Idempotency-Key"),
             posts[2].header("Idempotency-Key")
         );
+        drop(calls);
+
+        fake.reply(
+            "POST /imports/upload",
+            201,
+            json!({ "id": "f2", "file_id": "f2", "filename": "next.csv",
+                "content_type": "text/csv", "byte_size": 12 }),
+        );
+        fake.reply("POST /imports", 201, import("mapping"));
+        let replaced = block_on(start_import(
+            &api,
+            retries,
+            "products",
+            "next.csv",
+            "text/csv",
+            b"slug,price\n",
+            Some("f1".into()),
+        ))
+        .unwrap();
+        assert_eq!(replaced.1, "f2");
+        assert_eq!(
+            fake.keys()
+                .iter()
+                .rev()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["POST /imports", "POST /imports/upload"]
+        );
+        assert_eq!(
+            fake.bodies("POST /imports").last().unwrap(),
+            &json!({ "kind": "products", "file_id": "f2" })
+        );
     });
+}
+
+#[test]
+fn failed_row_errors_name_the_field() {
+    assert_eq!(
+        ecom_rust_admin::settings_imports::row_error(Some(&json!({
+            "code": "validation_error",
+            "field": "email",
+            "message": "is invalid"
+        }))),
+        "email is invalid"
+    );
 }
 
 #[test]
