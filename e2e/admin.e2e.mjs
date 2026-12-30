@@ -3215,7 +3215,28 @@ async function returnsFlow({ store, base, shopper }) {
     .find((level) => level.variant_id === product.default_variant_id && level.stock_location_id === home.id).count_on_hand;
 
   step("returns on order detail");
-  const order = await place("return@example.com");
+  const waiting = await place("return@example.com");
+  // Leave this second order unfulfilled so Create return stays closed.
+  const openCart = await api("POST", "/store/carts", shopper, {});
+  const openGuest = { ...shopper, "x-ecom-cart-token": openCart.token };
+  const openPath = `/store/carts/${openCart.id}`;
+  await api("POST", `${openPath}/items`, openGuest, { variant_id: product.default_variant_id, quantity: 1 });
+  const openMethods = await api("GET", "/store/delivery_methods", openGuest);
+  await api("PATCH", openPath, openGuest, {
+    email: "waiting@example.com",
+    delivery_method_id: openMethods.data.find((method) => method.fulfillment_type !== "digital").id,
+    shipping_address: { first_name: "Wait", last_name: "Buyer", address1: "3 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+  });
+  const openPay = await api("GET", `${openPath}/payment_methods`, openGuest);
+  await api("POST", `${openPath}/payments`, openGuest, { payment_method_id: openPay.data[0].id });
+  const openReady = await api("GET", openPath, openGuest);
+  const unshipped = (await api("POST", `${openPath}/complete`, openGuest, { expected_total: openReady.total })).order;
+  await page.goto(`${base}/orders/${unshipped.id}`);
+  await page.see("Nothing on this order can be returned yet.");
+  assert.equal((await page.text()).includes("Create return"), false);
+  await checkLayouts("return-nothing-yet", { desktop: true, mobile: true });
+
+  const order = waiting;
   const url = `${base}/orders/${order.id}`;
   const before = await onHand();
   await page.goto(url);
@@ -3225,6 +3246,15 @@ async function returnsFlow({ store, base, shopper }) {
   await loadFails("/returns", url, "Could not load returns. Retry to manage them.");
   await page.see("No returns on this order");
 
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/fulfillments")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await checkLayouts("return-create-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+
   await page.click("Create return", card);
   await page.see("Choose the shipped items and quantities coming back.");
   await checkLayouts("return-create", { mobile: true });
@@ -3232,7 +3262,7 @@ async function returnsFlow({ store, base, shopper }) {
   await page.fill(qty, "9");
   await page.click("Create return", 'form[aria-label="Create return"]');
   await page.see("That is more than you can return. Lower the quantity.");
-  await page.fill(qty, "1");
+  await page.fill(qty, "2");
   await page.click("Create return", 'form[aria-label="Create return"]');
   await page.see("Return created.");
   await page.see("requested");
@@ -3248,11 +3278,19 @@ async function returnsFlow({ store, base, shopper }) {
   await page.click("Receive items", card);
   await page.see("Record what arrived and whether each item can go back into stock.");
   await checkLayouts("return-receive", { mobile: true });
+  const receiveQty = `#receive-qty-${(await api("GET", `/admin/orders/${order.id}/returns`, staff)).data[0].lines[0].id}`;
+  await page.fill(receiveQty, "1");
   await page.click("Receive items", 'form[aria-label="Receive items"]');
   await page.see("Return received.");
   await page.see("units went back into stock.");
   await until("restocked", async () => (await onHand()) === before + 1);
   await page.see("received");
+  await page.see("Receive items");
+  await checkLayouts("return-partial", { desktop: true, mobile: true });
+  await page.click("Receive items", card);
+  await page.click("Receive items", 'form[aria-label="Receive items"]');
+  await until("restocked both", async () => (await onHand()) === before + 2);
+  await until("receive closed", async () => !(await page.text()).includes("Receive items"));
 
   await page.click("Refund return", card);
   await page.see("Confirm how much to refund for the received items.");
@@ -3260,6 +3298,8 @@ async function returnsFlow({ store, base, shopper }) {
   await checkLayouts("return-refund", { desktop: true, mobile: true });
   await page.click("Refund return", 'form[aria-label="Refund return"]');
   await page.see("will be refunded as Original payment.");
+  assert.equal(await page.eval(() => document.querySelector('dialog[open] .eu-button:last-child').dataset.variant), "destructive");
+  await checkLayouts("return-refund-confirm", { desktop: true, mobile: true });
   await page.click("Hold refund", "dialog[open]");
   await page.click("Refund return", 'form[aria-label="Refund return"]');
   await page.click("Refund return", "dialog[open]");
@@ -3304,6 +3344,14 @@ async function returnsFlow({ store, base, shopper }) {
   await page.click("Receive items", card);
   await page.click("Receive items", 'form[aria-label="Receive items"]');
   await page.see("Return received.");
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/customers")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Refund return", card);
+  await page.see("Could not refund this return. Reload the return to check its status before trying again.");
+  await checkLayouts("return-refund-lookup-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
   await page.click("Refund return", card);
   await page.see("Store credit");
   await page.click("Store credit", 'form[aria-label="Refund return"]');

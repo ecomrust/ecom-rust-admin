@@ -1078,6 +1078,7 @@
   "returns.error": "Could not load returns. Retry to manage them.",
   "returns.create": "Create return",
   "returns.create_help": "Choose the shipped items and quantities coming back.",
+  "returns.none_yet": "Nothing on this order can be returned yet.",
   "returns.create_loading": "Loading returnable items",
   "returns.create_error": "Could not create this return. Check the quantities and try again.",
   "returns.created": "Return created.",

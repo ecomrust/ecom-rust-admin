@@ -907,6 +907,15 @@ fn sample_return(status: &str, quantity: i32) -> OrderReturn {
 }
 
 #[test]
+fn a_partial_receipt_still_offers_receive() {
+    let mut record = sample_return("received", 2);
+    record.lines[0].received_quantity = 1;
+    assert!(record.open_receive());
+    record.lines[0].received_quantity = 2;
+    assert!(!record.open_receive());
+}
+
+#[test]
 fn returnable_units_ignore_canceled_returns() {
     let lines = parse(order("a", "placed", "paid")).items;
     let open = sample_return("requested", 1);

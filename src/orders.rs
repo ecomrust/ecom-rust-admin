@@ -2657,26 +2657,28 @@ pub fn return_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
     known_error(err, &known, banner, shown)
 }
 
-async fn order_has_customer(api: &StoreClient, permissions: &Permissions, order: &Order) -> bool {
+async fn order_has_customer(
+    api: &StoreClient,
+    permissions: &Permissions,
+    order: &Order,
+) -> Result<bool, ClientError> {
     if order
         .customer_id
         .as_deref()
         .is_some_and(|id| !id.is_empty())
     {
-        return true;
+        return Ok(true);
     }
     if !permissions.can("read_customers") {
-        return false;
+        return Ok(false);
     }
     let Some(email) = order.email.as_deref().filter(|email| !email.is_empty()) else {
-        return false;
+        return Ok(false);
     };
     let mut cursor: Option<String> = None;
     let customer = loop {
         let path = api::page_path("/customers", &[(SEARCH, email)], cursor.as_deref());
-        let Ok(page) = api.get::<Page<Customer>>(&path).await else {
-            return false;
-        };
+        let page = api.get::<Page<Customer>>(&path).await?;
         if let Some(found) = page
             .data
             .into_iter()
@@ -2686,7 +2688,7 @@ async fn order_has_customer(api: &StoreClient, permissions: &Permissions, order:
         }
         match page.meta.next_cursor {
             Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => return false,
+            _ => return Ok(false),
         }
     };
     #[derive(Deserialize)]
@@ -2705,15 +2707,13 @@ async fn order_has_customer(api: &StoreClient, permissions: &Permissions, order:
             }
             _ => format!("{}&limit=25", orders_path(&customer.id)),
         };
-        let Ok(page) = api.get::<Page<Listed>>(&path).await else {
-            return false;
-        };
+        let page = api.get::<Page<Listed>>(&path).await?;
         if page.data.iter().any(|row| row.id == order.id) {
-            return true;
+            return Ok(true);
         }
         match page.meta.next_cursor {
             Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => return false,
+            _ => return Ok(false),
         }
     }
 }
@@ -2912,18 +2912,54 @@ impl Returns {
             }
         });
         let can_create = self.writable && self.reads_items;
+        let create_lines = lines.clone();
+        let offer_create = move || {
+            if !can_create {
+                return false;
+            }
+            let Some(shipped) = self.shipped else {
+                return false;
+            };
+            let ready = shipped.state.with(|state| {
+                state
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .cloned()
+            });
+            let returns = self.list.state.with(|state| {
+                state
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .cloned()
+            });
+            match (ready, returns) {
+                (Some(shipped), Some(returns)) => {
+                    !returnable(&shipped, &returns, &create_lines.get_value()).is_empty()
+                }
+                _ => false,
+            }
+        };
         view! {
             <Card title=t("returns.title")>
                 <Banner message=self.error/>
                 <Banner message=self.notice tone="success"/>
                 {move || {
                     let empty = self.list.state.with(|state| matches!(state, Some(Ok(rows)) if rows.is_empty()));
-                    (can_create && !empty && self.panel.with(Option::is_none)).then(|| view! {
+                    (offer_create() && !empty && self.panel.with(Option::is_none)).then(|| view! {
                         <div class="actions start">
                             <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
                                 {t("returns.create")}
                             </Button>
                         </div>
+                    })
+                }}
+                {move || {
+                    let no_returns = self.list.state.with(|state| matches!(state, Some(Ok(rows)) if rows.is_empty()));
+                    let loaded = self.shipped.is_some_and(|list| {
+                        list.state.with(|state| matches!(state, Some(Ok(_))))
+                    });
+                    (can_create && no_returns && loaded && !offer_create()).then(|| view! {
+                        <p class="eu-label">{t("returns.none_yet")}</p>
                     })
                 }}
                 {move || self.panel.get().map(|panel| match panel {
@@ -2935,7 +2971,7 @@ impl Returns {
                     if rows.is_empty() {
                         return view! {
                             <EmptyState heading=t("returns.empty") body=t("returns.empty_body")>
-                                {move || (can_create && self.panel.with(Option::is_none)).then(|| view! {
+                                {move || (offer_create() && self.panel.with(Option::is_none)).then(|| view! {
                                     <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
                                         {t("returns.create")}
                                     </Button>
@@ -3108,8 +3144,16 @@ impl Returns {
         view! {
             <div class="stack divider">
                 <h3>{t("returns.create")}</h3>
-                {loaded.view_as(None, t("returns.create_loading"), t("returns.error"), move |(shipped, returns, reasons): (Vec<Fulfillment>, Vec<OrderReturn>, Vec<ReturnReason>)| {
+                {loaded.view_as(None, t("returns.create_loading"), t("returns.create_error"), move |(shipped, returns, reasons): (Vec<Fulfillment>, Vec<OrderReturn>, Vec<ReturnReason>)| {
                     let items = returnable(&shipped, &returns, &lines.get_value());
+                    if items.is_empty() {
+                        return view! {
+                            <p class="eu-label">{t("returns.none_yet")}</p>
+                            <div class="actions">
+                                <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                            </div>
+                        }.into_any();
+                    }
                     let form = CreateReturn::new(&items);
                     if let Some(first) = items.first() {
                         focus_later(format!("return-qty-{}", first.fulfillment_item_id));
@@ -3148,6 +3192,11 @@ impl Returns {
                         </form>
                     }.into_any()
                 })}
+                <Show when=move || !loaded.state.with(|state| matches!(state, Some(Ok(_))))>
+                    <div class="actions">
+                        <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                    </div>
+                </Show>
             </div>
         }
     }
@@ -3214,13 +3263,13 @@ impl Returns {
             move |api| {
                 let order = order.get_value();
                 let permissions = permissions.get_value();
-                async move { Ok(order_has_customer(&api, &permissions, &order).await) }
+                async move { order_has_customer(&api, &permissions, &order).await }
             }
         });
         view! {
             <div class="stack divider">
                 <h3>{t("returns.refund")}</h3>
-                {customer.view_as(None, t("returns.refund_loading"), t("returns.error"), move |has_customer: bool| {
+                {customer.view_as(None, t("returns.refund_loading"), t("returns.refund_error"), move |has_customer: bool| {
                     let Some(record) = record.clone() else { return ().into_any() };
                     let form = RefundReturn::new(&record);
                     let confirm = RwSignal::new(false);
@@ -3270,7 +3319,7 @@ impl Returns {
                                 message=confirm_text.get()
                                 confirm_label=t("returns.refund")
                                 dismiss_label=t("returns.hold")
-                                destructive=false
+                                destructive=true
                                 on_confirm=Callback::new({
                                     let id = id.clone();
                                     let record = record.clone();
@@ -3284,6 +3333,11 @@ impl Returns {
                         }}
                     }.into_any()
                 })}
+                <Show when=move || !customer.state.with(|state| matches!(state, Some(Ok(_))))>
+                    <div class="actions">
+                        <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                    </div>
+                </Show>
             </div>
         }
     }
