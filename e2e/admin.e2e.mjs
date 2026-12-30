@@ -487,6 +487,7 @@ async function run() {
   assert.equal(page.requests.some((r) => r.url.endsWith("/payments")), false);
   assert.equal(page.requests.some((r) => r.url.endsWith("/fulfillments")), false);
   assert.equal(page.requests.some((r) => r.url.endsWith("/refunds")), false);
+  assert.equal(page.requests.some((r) => r.url.endsWith("/returns")), true);
   assert.equal(await page.disabled("Cancel order"), undefined);
   await page.goto(`${kernel.origin}${productPath}`);
   await until("read-only editor", () => page.eval(() => document.querySelector("#name")?.disabled));
@@ -569,6 +570,7 @@ async function run() {
   await digitalGoods({ store, base, shopper });
   await pickup({ store, base, shopper });
   await loyalty({ store, base, shopper });
+  await returnsFlow({ store, base, shopper });
   await csvImportExport({ store, base });
 
   step("reload restore and sign out");
@@ -3177,6 +3179,222 @@ async function loyalty({ store, base, shopper }) {
   await page.rewriting(null);
   await loadFails("/gift_cards", cards, "Could not load gift cards. Retry, or sign in again if your session expired.");
   await loadFails("/store_credits", credits, "Could not load store credit. Retry, or sign in again if your session expired.");
+}
+
+async function returnsFlow({ store, base, shopper }) {
+  const staff = await staffHeaders(store);
+  const card = 'section[aria-label="Returns"]';
+  const product = await api("POST", "/admin/products", staff, { name: "Return mug", price: { amount: "18.00", currency: "USD" } });
+  await api("POST", `/admin/products/${product.id}/activate`, staff, {});
+  const home = (await api("GET", "/admin/stock_locations", staff)).data.find((location) => location.is_default);
+  await api("POST", "/admin/stock_levels/bulk_upsert", staff, {
+    stock_levels: [{ variant_id: product.default_variant_id, stock_location_id: home.id, count_on_hand: 6 }],
+  });
+  const place = async (email, auth = {}) => {
+    const cart = await api("POST", "/store/carts", shopper, {});
+    const guest = { ...shopper, ...auth, "x-ecom-cart-token": cart.token };
+    const path = `/store/carts/${cart.id}`;
+    await api("POST", `${path}/items`, guest, { variant_id: product.default_variant_id, quantity: 2 });
+    const methods = await api("GET", "/store/delivery_methods", guest);
+    await api("PATCH", path, guest, {
+      email,
+      delivery_method_id: methods.data.find((method) => method.fulfillment_type !== "digital").id,
+      shipping_address: { first_name: "Return", last_name: "Buyer", address1: "3 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+    });
+    const pay = await api("GET", `${path}/payment_methods`, guest);
+    await api("POST", `${path}/payments`, guest, { payment_method_id: pay.data[0].id });
+    const ready = await api("GET", path, guest);
+    const order = (await api("POST", `${path}/complete`, guest, { expected_total: ready.total })).order;
+    const payment = (await api("GET", `/admin/orders/${order.id}/payments`, staff)).data[0];
+    await api("POST", `/admin/orders/${order.id}/payments/${payment.id}/capture`, staff, { amount: payment.amount });
+    const fulfillment = (await api("GET", `/admin/orders/${order.id}/fulfillments`, staff)).data[0];
+    await api("POST", `/admin/orders/${order.id}/fulfillments/${fulfillment.id}/fulfill`, staff, { tracking_number: "RET1" });
+    return order;
+  };
+  const onHand = async () => (await api("GET", "/admin/stock_levels", staff)).data
+    .find((level) => level.variant_id === product.default_variant_id && level.stock_location_id === home.id).count_on_hand;
+
+  step("returns on order detail");
+  const waiting = await place("return@example.com");
+  // Leave this second order unfulfilled so Create return stays closed.
+  const openCart = await api("POST", "/store/carts", shopper, {});
+  const openGuest = { ...shopper, "x-ecom-cart-token": openCart.token };
+  const openPath = `/store/carts/${openCart.id}`;
+  await api("POST", `${openPath}/items`, openGuest, { variant_id: product.default_variant_id, quantity: 1 });
+  const openMethods = await api("GET", "/store/delivery_methods", openGuest);
+  await api("PATCH", openPath, openGuest, {
+    email: "waiting@example.com",
+    delivery_method_id: openMethods.data.find((method) => method.fulfillment_type !== "digital").id,
+    shipping_address: { first_name: "Wait", last_name: "Buyer", address1: "3 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+  });
+  const openPay = await api("GET", `${openPath}/payment_methods`, openGuest);
+  await api("POST", `${openPath}/payments`, openGuest, { payment_method_id: openPay.data[0].id });
+  const openReady = await api("GET", openPath, openGuest);
+  const unshipped = (await api("POST", `${openPath}/complete`, openGuest, { expected_total: openReady.total })).order;
+  await page.goto(`${base}/orders/${unshipped.id}`);
+  await page.see("Nothing on this order can be returned yet.");
+  assert.equal((await page.text()).includes("Create return"), false);
+  await checkLayouts("return-nothing-yet", { desktop: true, mobile: true });
+
+  const order = waiting;
+  const url = `${base}/orders/${order.id}`;
+  const before = await onHand();
+  await page.goto(url);
+  await page.see("No returns on this order");
+  await page.see("Create a return when a customer sends items back.");
+  await checkLayouts("returns-empty", { desktop: true, mobile: true });
+  await loadFails("/returns", url, "Could not load returns. Retry to manage them.");
+  await page.see("No returns on this order");
+
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/fulfillments")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.reload();
+  await page.see("Could not load fulfillments. Retry to manage shipping for this order.");
+  await page.see("No returns on this order");
+  await page.see("Create return");
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await checkLayouts("return-fulfillment-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+  await page.reload();
+  await page.see("Create return");
+
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/fulfillments")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await checkLayouts("return-create-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/return_reasons")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await page.see("Retry load");
+  assert.equal((await page.text()).includes("Reason (optional)"), false);
+  await checkLayouts("return-reason-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+
+  await page.click("Create return", card);
+  await page.see("Choose the shipped items and quantities coming back.");
+  await page.see("Reason (optional)");
+  await checkLayouts("return-create", { mobile: true });
+  const qty = `#return-qty-${(await api("GET", `/admin/orders/${order.id}/fulfillments`, staff)).data[0].items[0].id}`;
+  await page.fill(qty, "9");
+  await page.click("Create return", 'form[aria-label="Create return"]');
+  await page.see("That is more than you can return. Lower the quantity.");
+  await page.fill(qty, "2");
+  await page.click("Create return", 'form[aria-label="Create return"]');
+  await page.see("Return created.");
+  await page.see("requested");
+  await checkLayouts("return-requested", { desktop: true, mobile: true });
+
+  await page.click("Cancel return", card);
+  await page.see("This closes the return request without a refund.");
+  await page.click("Keep return", "dialog[open]");
+  await page.click("Approve return", card);
+  await page.see("Return approved.");
+  await page.see("approved");
+
+  await page.click("Receive items", card);
+  await page.see("Record what arrived and whether each item can go back into stock.");
+  await checkLayouts("return-receive", { mobile: true });
+  const receiveQty = `#receive-qty-${(await api("GET", `/admin/orders/${order.id}/returns`, staff)).data[0].lines[0].id}`;
+  await page.fill(receiveQty, "1");
+  await page.click("Receive items", 'form[aria-label="Receive items"]');
+  await page.see("Return received.");
+  await page.see("units went back into stock.");
+  await until("restocked", async () => (await onHand()) === before + 1);
+  await page.see("received");
+  await page.see("Receive items");
+  await checkLayouts("return-partial", { desktop: true, mobile: true });
+  await page.click("Receive items", card);
+  await page.click("Receive items", 'form[aria-label="Receive items"]');
+  await until("restocked both", async () => (await onHand()) === before + 2);
+  await until("receive closed", async () => !(await page.text()).includes("Receive items"));
+
+  await page.click("Refund return", card);
+  await page.see("Confirm how much to refund for the received items.");
+  assert.equal(await page.exists("Store credit"), false);
+  await checkLayouts("return-refund", { desktop: true, mobile: true });
+  await page.click("Refund return", 'form[aria-label="Refund return"]');
+  await page.see("will be refunded as Original payment.");
+  assert.equal(await page.eval(() => document.querySelector('dialog[open] .eu-button:last-child').dataset.variant), "destructive");
+  await checkLayouts("return-refund-confirm", { desktop: true, mobile: true });
+  await page.click("Hold refund", "dialog[open]");
+  await page.click("Refund return", 'form[aria-label="Refund return"]');
+  await page.click("Refund return", "dialog[open]");
+  await until("return refunded", async () => {
+    const current = (await api("GET", `/admin/orders/${order.id}/returns`, staff)).data[0];
+    return current.status === "refunded" || current.settlement_status === "completed";
+  });
+  await page.goto(url);
+  await page.see("refunded");
+
+  step("customer return store credit");
+  const member = await api("POST", "/store/auth/register", shopper, {
+    email: "return-buyer@example.com", password: "correct-horse-battery", first_name: "Return", last_name: "Buyer",
+  });
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const buyer = { ...shopper, authorization: `Bearer ${member.access_token}`, "x-ecom-cart-token": cart.token };
+  const customerPath = `/store/carts/${cart.id}`;
+  await api("POST", `${customerPath}/associate`, buyer, {});
+  await api("POST", `${customerPath}/items`, buyer, { variant_id: product.default_variant_id, quantity: 1 });
+  const customerMethods = await api("GET", "/store/delivery_methods", buyer);
+  await api("PATCH", customerPath, buyer, {
+    email: "return-buyer@example.com",
+    delivery_method_id: customerMethods.data.find((method) => method.fulfillment_type !== "digital").id,
+    shipping_address: { first_name: "Return", last_name: "Buyer", address1: "3 Main", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+  });
+  const customerPay = await api("GET", `${customerPath}/payment_methods`, buyer);
+  await api("POST", `${customerPath}/payments`, buyer, { payment_method_id: customerPay.data[0].id });
+  const customerReady = await api("GET", customerPath, buyer);
+  const customerOrder = (await api("POST", `${customerPath}/complete`, buyer, { expected_total: customerReady.total })).order;
+  const customerPayment = (await api("GET", `/admin/orders/${customerOrder.id}/payments`, staff)).data[0];
+  await api("POST", `/admin/orders/${customerOrder.id}/payments/${customerPayment.id}/capture`, staff, { amount: customerPayment.amount });
+  const customerFulfillment = (await api("GET", `/admin/orders/${customerOrder.id}/fulfillments`, staff)).data[0];
+  await api("POST", `/admin/orders/${customerOrder.id}/fulfillments/${customerFulfillment.id}/fulfill`, staff, { tracking_number: "RET2" });
+  await page.goto(`${base}/orders/${customerOrder.id}`);
+  await page.see("No returns on this order");
+  await page.click("Create return", card);
+  await page.see("Choose the shipped items and quantities coming back.");
+  await page.click("Create return", 'form[aria-label="Create return"]');
+  await page.see("Return created.");
+  await page.click("Approve return", card);
+  await page.see("Return approved.");
+  await page.click("Receive items", card);
+  await page.click("Receive items", 'form[aria-label="Receive items"]');
+  await page.see("Return received.");
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/customers")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
+  await page.click("Refund return", card);
+  await page.see("Could not refund this return. Reload the return to check its status before trying again.");
+  await checkLayouts("return-refund-lookup-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+  await page.click("Refund return", card);
+  await page.see("Store credit");
+  await page.click("Store credit", 'form[aria-label="Refund return"]');
+  await page.click("Refund return", 'form[aria-label="Refund return"]');
+  await page.see("will be refunded as Store credit.");
+  await page.click("Refund return", "dialog[open]");
+  await until("store credit refund", async () => (await api("GET", `/admin/orders/${customerOrder.id}/returns`, staff)).data[0].status === "refunded");
+  await page.goto(`${base}/orders/${customerOrder.id}`);
+  await page.see("refunded");
+  await checkLayouts("return-refunded", { desktop: true });
+
+  await as(["read_orders", "read_fulfillments"]);
+  await page.goto(url);
+  await page.see("Returns");
+  assert.equal((await page.text()).includes("Create return"), false);
+  await page.rewriting(null);
 }
 
 async function csvImportExport({ store, base }) {

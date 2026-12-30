@@ -5,15 +5,16 @@ use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{self, Call, Context, Retries, encode, optional};
-use crate::inventory::{focus_later, invalid, saved, variant_label, whole};
+use crate::api::{self, Call, Context, Page, Retries, encode, optional};
+use crate::customers::{Customer, orders_path};
+use crate::inventory::{SEARCH, focus_later, invalid, saved, variant_label, whole};
 use crate::locale::{items, t};
 use crate::product_form::is_price;
 use crate::products::{load_with, tenant};
 use crate::settings_delivery::type_label;
 use crate::ui::{
-    Adjustments, Badge, Banner, Card, Checkbox, CopyButton, Copyable, EmptyState, Fields, Header,
-    Load, Totals, date, error_for, field_errors, known_error, write_error,
+    Adjustments, Badge, Banner, Card, Checkbox, Choices, CopyButton, Copyable, EmptyState, Fields,
+    Header, Load, Select, Totals, date, error_for, field_errors, known_error, write_error,
 };
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -24,6 +25,8 @@ pub struct Order {
     pub payment_status: String,
     pub fulfillment_status: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
     pub currency: String,
     pub item_total: String,
     pub delivery_total: String,
@@ -373,6 +376,31 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
         billing.downloads = downloads;
     }
     let billing = billing;
+    let returns = tenant.permissions.can("read_orders").then(|| {
+        let id = order_id.get_value();
+        Returns {
+            api,
+            order: order_id,
+            detail,
+            list: load_with(tenant.api.clone(), move |api| {
+                let id = id.clone();
+                async move { api::list::<OrderReturn>(&api, &returns_path(&id)).await }
+            }),
+            shipped: shipping.map(|s| s.list),
+            permissions: StoredValue::new(tenant.permissions.clone()),
+            writable: tenant.permissions.can("write_orders"),
+            reads_items: tenant.permissions.can("read_fulfillments"),
+            busy,
+            panel: RwSignal::new(None),
+            retries: Retries::new(),
+            error: RwSignal::new(None),
+            notice: RwSignal::new(None),
+            poll_done: RwSignal::new(false),
+            polling: StoredValue::new(false),
+            refunds: returned,
+            payments: paid,
+        }
+    });
     let back = tenant.href("orders");
     let permissions = tenant.permissions.clone();
     let on_cancel = Callback::new(move |()| {
@@ -543,6 +571,7 @@ pub fn order_page(ctx: RouteCtx) -> impl IntoView {
                             </Card>
                         }
                     })}
+                    {returns.map(|returns| returns.card(order.clone(), order.items.clone()))}
                 }
             })}
             <ConfirmDialog
@@ -670,6 +699,8 @@ pub struct Fulfillment {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct FulfillmentItem {
+    #[serde(default)]
+    pub id: String,
     pub line_item_id: String,
     pub name: String,
     pub quantity: i32,
@@ -2487,5 +2518,1035 @@ impl Downloads {
                 </Card>
             })
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReturnLine {
+    pub id: String,
+    pub fulfillment_item_id: String,
+    pub line_item_id: String,
+    pub quantity: i32,
+    #[serde(default)]
+    pub received_quantity: i32,
+    #[serde(default)]
+    pub resellable_quantity: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OrderReturn {
+    pub id: String,
+    pub number: String,
+    pub status: String,
+    pub currency: String,
+    #[serde(default)]
+    pub memo: Option<String>,
+    #[serde(default)]
+    pub stock_location_id: String,
+    #[serde(default)]
+    pub refund_method: Option<String>,
+    #[serde(default)]
+    pub settlement_status: Option<String>,
+    pub refund_total: String,
+    pub refundable_total: String,
+    #[serde(default)]
+    pub restocked: i32,
+    #[serde(default)]
+    pub lines: Vec<ReturnLine>,
+}
+
+impl OrderReturn {
+    pub fn pending(&self) -> bool {
+        self.settlement_status.as_deref() == Some("pending")
+    }
+
+    pub fn failed(&self) -> bool {
+        self.settlement_status.as_deref() == Some("failed")
+    }
+
+    pub fn open_receive(&self) -> bool {
+        matches!(self.status.as_str(), "approved" | "received")
+            && self
+                .lines
+                .iter()
+                .any(|line| line.received_quantity < line.quantity)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReturnReason {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Returnable {
+    pub fulfillment_item_id: String,
+    pub name: String,
+    pub left: i32,
+}
+
+pub fn returns_path(order: &str) -> String {
+    format!("/orders/{}/returns", encode(order))
+}
+
+pub fn return_path(order: &str, id: &str, action: &str) -> String {
+    format!("{}/{}/{}", returns_path(order), encode(id), action)
+}
+
+/// Shipped units minus quantities already on returns that are not canceled.
+pub fn returnable(
+    shipped: &[Fulfillment],
+    returns: &[OrderReturn],
+    lines: &[Line],
+) -> Vec<Returnable> {
+    let mut taken = std::collections::BTreeMap::<&str, i32>::new();
+    for record in returns.iter().filter(|record| record.status != "canceled") {
+        for line in &record.lines {
+            *taken.entry(line.fulfillment_item_id.as_str()).or_default() += line.quantity;
+        }
+    }
+    let mut out = Vec::new();
+    for fulfillment in shipped {
+        for item in &fulfillment.items {
+            if item.status != "shipped" && item.status != "returned" {
+                continue;
+            }
+            let left = item
+                .quantity
+                .saturating_sub(*taken.get(item.id.as_str()).unwrap_or(&0));
+            if left <= 0 || item.id.is_empty() {
+                continue;
+            }
+            let options = lines
+                .iter()
+                .find(|line| line.id == item.line_item_id)
+                .map_or("", |line| line.options_text.as_str());
+            out.push(Returnable {
+                fulfillment_item_id: item.id.clone(),
+                name: variant_label(&item.name, options),
+                left,
+            });
+        }
+    }
+    out
+}
+
+fn return_stale(err: &ClientError) -> bool {
+    matches!(
+        err.code(),
+        "not_found" | "not_approved" | "not_received" | "not_approvable" | "not_cancelable"
+    )
+}
+
+pub fn return_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
+    let known = [
+        (
+            "quantity_exceeds_returnable",
+            t("error.quantity_exceeds_returnable"),
+        ),
+        ("outside_return_window", t("error.outside_return_window")),
+        ("refund_exceeds_balance", t("returns.refund_exceeds")),
+        ("customer_required", t("returns.customer_required")),
+        ("not_found", t("returns.changed")),
+        ("not_approved", t("returns.changed")),
+        ("not_received", t("returns.changed")),
+        ("not_approvable", t("returns.changed")),
+        ("not_cancelable", t("returns.changed")),
+    ];
+    known_error(err, &known, banner, shown)
+}
+
+async fn order_has_customer(
+    api: &StoreClient,
+    permissions: &Permissions,
+    order: &Order,
+) -> Result<bool, ClientError> {
+    if order
+        .customer_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+    {
+        return Ok(true);
+    }
+    if !permissions.can("read_customers") {
+        return Ok(false);
+    }
+    let Some(email) = order.email.as_deref().filter(|email| !email.is_empty()) else {
+        return Ok(false);
+    };
+    let mut cursor: Option<String> = None;
+    let customer = loop {
+        let path = api::page_path("/customers", &[(SEARCH, email)], cursor.as_deref());
+        let page = api.get::<Page<Customer>>(&path).await?;
+        if let Some(found) = page
+            .data
+            .into_iter()
+            .find(|customer| customer.email.eq_ignore_ascii_case(email))
+        {
+            break found;
+        }
+        match page.meta.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => return Ok(false),
+        }
+    };
+    #[derive(Deserialize)]
+    struct Listed {
+        id: String,
+    }
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match cursor.as_deref() {
+            Some(cursor) if !cursor.is_empty() => {
+                format!(
+                    "{}&limit=25&cursor={}",
+                    orders_path(&customer.id),
+                    encode(cursor)
+                )
+            }
+            _ => format!("{}&limit=25", orders_path(&customer.id)),
+        };
+        let page = api.get::<Page<Listed>>(&path).await?;
+        if page.data.iter().any(|row| row.id == order.id) {
+            return Ok(true);
+        }
+        match page.meta.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => return Ok(false),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum ReturnPanel {
+    Create,
+    Receive(String),
+    Refund(String),
+}
+
+#[derive(Clone, Copy)]
+struct Returns {
+    api: StoredValue<StoreClient>,
+    order: StoredValue<String>,
+    detail: Load<(Context, Order)>,
+    list: Load<Vec<OrderReturn>>,
+    shipped: Option<Load<Vec<Fulfillment>>>,
+    permissions: StoredValue<std::sync::Arc<Permissions>>,
+    writable: bool,
+    reads_items: bool,
+    busy: RwSignal<bool>,
+    panel: RwSignal<Option<ReturnPanel>>,
+    retries: Retries,
+    error: RwSignal<Option<String>>,
+    notice: RwSignal<Option<String>>,
+    poll_done: RwSignal<bool>,
+    polling: StoredValue<bool>,
+    refunds: Option<Load<Vec<Refund>>>,
+    payments: Option<Load<Vec<Payment>>>,
+}
+
+impl Returns {
+    fn open(self, panel: ReturnPanel) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.error.set(None);
+        self.notice.set(None);
+        self.panel.set(Some(panel));
+    }
+
+    fn send(
+        self,
+        call: Call,
+        done: String,
+        banner: &'static str,
+        form: Option<(RwSignal<Fields>, RwSignal<Option<String>>)>,
+    ) {
+        if self.busy.get_untracked() || !self.writable {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        spawn_write(async move {
+            let result = self.retries.send::<OrderReturn>(&api, call).await;
+            let refresh = match &result {
+                Ok(_) => true,
+                Err(err) => return_stale(err),
+            };
+            let reloads = if refresh {
+                let fresh = reread_order(&api, &order).await;
+                let now = api::list::<OrderReturn>(&api, &returns_path(&order)).await;
+                let shipped = match self.shipped {
+                    Some(_) => Some(
+                        api::list::<Fulfillment>(
+                            &api,
+                            &format!("/orders/{}/fulfillments", encode(&order)),
+                        )
+                        .await,
+                    ),
+                    None => None,
+                };
+                let refunded = match self.refunds {
+                    Some(_) => Some(
+                        api::list::<Refund>(&api, &format!("/orders/{}/refunds", encode(&order)))
+                            .await,
+                    ),
+                    None => None,
+                };
+                let paid = match self.payments {
+                    Some(_) => Some(
+                        api::list::<Payment>(&api, &format!("/orders/{}/payments", encode(&order)))
+                            .await,
+                    ),
+                    None => None,
+                };
+                Some((fresh, now, shipped, refunded, paid))
+            } else {
+                None
+            };
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            match result {
+                Ok(record) => {
+                    let message = if done == t("returns.received") {
+                        format!(
+                            "{} {}",
+                            done,
+                            t("returns.restocked")
+                                .replace("{count}", &record.restocked.to_string())
+                        )
+                    } else {
+                        done
+                    };
+                    self.notice.set(Some(message));
+                    self.panel.set(None);
+                    self.poll_done.set(false);
+                }
+                Err(err) => match form {
+                    Some((errors, error)) if !refresh => {
+                        errors.try_set(field_errors(&err));
+                        error.try_set(Some(return_error(&err, banner, &["quantity", "amount"])));
+                    }
+                    _ => self.error.set(Some(return_error(&err, banner, &[]))),
+                },
+            }
+            let Some((fresh, now, shipped, refunded, paid)) = reloads else {
+                return;
+            };
+            self.list.replace(now);
+            if let (Some(list), Some(shipped)) = (self.shipped, shipped) {
+                list.replace(shipped);
+            }
+            if let (Some(refunds), Some(refunded)) = (self.refunds, refunded) {
+                refunds.replace(refunded);
+            }
+            if let (Some(payments), Some(paid)) = (self.payments, paid) {
+                payments.replace(paid);
+            }
+            show_order(self.detail, fresh);
+        });
+    }
+
+    fn refresh(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        let (api, order) = (self.api.get_value(), self.order.get_value());
+        spawn_write(async move {
+            let now = api::list::<OrderReturn>(&api, &returns_path(&order)).await;
+            let fresh = reread_order(&api, &order).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            self.poll_done.set(false);
+            self.list.replace(now);
+            show_order(self.detail, fresh);
+        });
+    }
+
+    fn card(self, order: Order, lines: Vec<Line>) -> AnyView {
+        let lines = StoredValue::new(lines);
+        let order = StoredValue::new(order);
+        Effect::new(move |_| {
+            let pending = self.list.state.with(
+                |state| matches!(state, Some(Ok(list)) if list.iter().any(OrderReturn::pending)),
+            );
+            if pending && !self.poll_done.get() && !self.polling.get_value() {
+                self.polling.set_value(true);
+                spawn_write(async move {
+                    for _ in 0..10 {
+                        pause(3000).await;
+                        if self.busy.is_disposed() {
+                            return;
+                        }
+                        if self.busy.get_untracked() {
+                            continue;
+                        }
+                        let api = self.api.get_value();
+                        let path = returns_path(&self.order.get_value());
+                        if let Ok(next) = api::list::<OrderReturn>(&api, &path).await {
+                            let still = next.iter().any(OrderReturn::pending);
+                            self.list.replace(Ok(next));
+                            if !still {
+                                break;
+                            }
+                        }
+                    }
+                    if !self.busy.is_disposed()
+                        && self.list.state.with_untracked(|state| {
+                            matches!(state, Some(Ok(list)) if list.iter().any(OrderReturn::pending))
+                        })
+                    {
+                        self.poll_done.try_set(true);
+                    }
+                    self.polling.try_set_value(false);
+                });
+            }
+        });
+        let can_create = self.writable && self.reads_items;
+        let create_lines = lines.clone();
+        let offer_create = move || {
+            if !can_create {
+                return false;
+            }
+            let Some(shipped) = self.shipped else {
+                return false;
+            };
+            let failed = shipped.state.with(|state| matches!(state, Some(Err(_))));
+            if failed {
+                return true;
+            }
+            let ready = shipped.state.with(|state| {
+                state
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .cloned()
+            });
+            let returns = self.list.state.with(|state| {
+                state
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .cloned()
+            });
+            match (ready, returns) {
+                (Some(shipped), Some(returns)) => {
+                    !returnable(&shipped, &returns, &create_lines.get_value()).is_empty()
+                }
+                _ => false,
+            }
+        };
+        view! {
+            <Card title=t("returns.title")>
+                <Banner message=self.error/>
+                <Banner message=self.notice tone="success"/>
+                {move || {
+                    let empty = self.list.state.with(|state| matches!(state, Some(Ok(rows)) if rows.is_empty()));
+                    (offer_create() && !empty && self.panel.with(Option::is_none)).then(|| view! {
+                        <div class="actions start">
+                            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
+                                {t("returns.create")}
+                            </Button>
+                        </div>
+                    })
+                }}
+                {move || {
+                    let no_returns = self.list.state.with(|state| matches!(state, Some(Ok(rows)) if rows.is_empty()));
+                    let loaded = self.shipped.is_some_and(|list| {
+                        list.state.with(|state| matches!(state, Some(Ok(_))))
+                    });
+                    (can_create && no_returns && loaded && !offer_create()).then(|| view! {
+                        <p class="eu-label">{t("returns.none_yet")}</p>
+                    })
+                }}
+                {move || self.panel.get().map(|panel| match panel {
+                    ReturnPanel::Create => self.create_form(lines).into_any(),
+                    ReturnPanel::Receive(id) => self.receive_form(id, lines).into_any(),
+                    ReturnPanel::Refund(id) => self.refund_form(id, order).into_any(),
+                })}
+                {self.list.view_as(None, t("returns.loading"), t("returns.error"), move |rows: Vec<OrderReturn>| {
+                    if rows.is_empty() {
+                        return view! {
+                            <EmptyState heading=t("returns.empty") body=t("returns.empty_body")>
+                                {move || (offer_create() && self.panel.with(Option::is_none)).then(|| view! {
+                                    <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
+                                        {t("returns.create")}
+                                    </Button>
+                                })}
+                            </EmptyState>
+                        }.into_any();
+                    }
+                    view! {
+                        <ul class="variant-list">
+                            {rows.into_iter().map(|record| self.block(record, lines)).collect_view()}
+                        </ul>
+                    }.into_any()
+                })}
+            </Card>
+        }
+        .into_any()
+    }
+
+    fn block(self, record: OrderReturn, lines: StoredValue<Vec<Line>>) -> impl IntoView {
+        let id = record.id.clone();
+        let approve = id.clone();
+        let receive = id.clone();
+        let refund = id.clone();
+        let cancel = id.clone();
+        let confirm = RwSignal::new(false);
+        let location = self.shipped.and_then(|list| {
+            list.state.with(|state| {
+                state
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|rows| {
+                        rows.iter().find_map(|fulfillment| {
+                            fulfillment
+                                .items
+                                .iter()
+                                .any(|item| {
+                                    record
+                                        .lines
+                                        .iter()
+                                        .any(|line| line.fulfillment_item_id == item.id)
+                                })
+                                .then(|| fulfillment.stock_location_name.clone())
+                                .flatten()
+                        })
+                    })
+            })
+        });
+        let restock = location.map(|name| t("returns.restock_note").replace("{location}", &name));
+        let names = lines.with_value(|lines| {
+            record
+                .lines
+                .iter()
+                .map(|line| {
+                    lines
+                        .iter()
+                        .find(|row| row.id == line.line_item_id)
+                        .map(|row| variant_label(&row.name, &row.options_text))
+                        .unwrap_or_else(|| line.line_item_id.clone())
+                })
+                .collect::<Vec<_>>()
+        });
+        let pending = record.pending();
+        let failed = record.failed();
+        let status = record.status.clone();
+        let number = record.number.clone();
+        view! {
+            <li class="stack tight" aria-label=number.clone()>
+                <div class="spread">
+                    <strong>{number.clone()}</strong>
+                    <Badge status=status.clone()/>
+                </div>
+                {record.memo.clone().map(|memo| view! { <p class="eu-label">{memo}</p> })}
+                <ul>
+                    {record.lines.iter().zip(names).map(|(line, name)| view! {
+                        <li class="eu-label">{format!("{} × {}", line.quantity, name)}</li>
+                    }).collect_view()}
+                </ul>
+                <p><MoneyText amount=record.refund_total.clone() currency=record.currency.clone()/></p>
+                {restock.map(|note| view! { <p class="eu-label">{note}</p> })}
+                {pending.then(|| view! { <p class="banner" role="status">{t("returns.refund_pending")}</p> })}
+                {failed.then(|| view! { <p class="banner" role="alert">{t("returns.refund_failed")}</p> })}
+                {move || (pending && self.poll_done.get()).then(|| view! {
+                    <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.refresh())>
+                        {t("returns.refresh")}
+                    </Button>
+                })}
+                {self.writable.then(|| view! {
+                    <div class="actions start">
+                        {(status == "requested").then(|| view! {
+                            <Button disabled=self.busy on_click=Callback::new({
+                                let approve = approve.clone();
+                                move |_| self.send(
+                                    Call::new("POST", return_path(&self.order.get_value(), &approve, "approve"), None),
+                                    t("returns.approved").into(),
+                                    t("returns.approve_error"),
+                                    None,
+                                )
+                            })>
+                                {t("returns.approve")}
+                            </Button>
+                        })}
+                        {record.open_receive().then(|| view! {
+                            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new({
+                                let receive = receive.clone();
+                                move |_| self.open(ReturnPanel::Receive(receive.clone()))
+                            })>
+                                {t("returns.receive")}
+                            </Button>
+                        })}
+                        {(status == "received" && !pending && !is_zero(&record.refundable_total)).then(|| view! {
+                            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new({
+                                let refund = refund.clone();
+                                move |_| self.open(ReturnPanel::Refund(refund.clone()))
+                            })>
+                                {t("returns.refund")}
+                            </Button>
+                        })}
+                        {matches!(status.as_str(), "requested" | "approved").then(|| view! {
+                            <Button variant=ButtonVariant::Destructive disabled=self.busy on_click=Callback::new(move |_| confirm.set(true))>
+                                {t("returns.cancel")}
+                            </Button>
+                        })}
+                    </div>
+                })}
+                <ConfirmDialog
+                    open=confirm
+                    title=t("returns.cancel")
+                    message=t("returns.cancel_confirm")
+                    confirm_label=t("returns.cancel")
+                    dismiss_label=t("returns.keep")
+                    destructive=true
+                    on_confirm=Callback::new({
+                        let cancel = cancel.clone();
+                        move |()| self.send(
+                            Call::new("POST", return_path(&self.order.get_value(), &cancel, "cancel"), Some(json!({}))),
+                            t("returns.canceled").into(),
+                            t("returns.cancel_error"),
+                            None,
+                        )
+                    })
+                />
+            </li>
+        }
+    }
+
+    fn create_form(self, lines: StoredValue<Vec<Line>>) -> impl IntoView {
+        let order = self.order.get_value();
+        let reads_reasons = self
+            .permissions
+            .with_value(|permissions| permissions.can("read_settings"));
+        let loaded = load_with(self.api.get_value(), move |api| {
+            let order = order.clone();
+            async move {
+                let shipped = api::list::<Fulfillment>(
+                    &api,
+                    &format!("/orders/{}/fulfillments", encode(&order)),
+                )
+                .await?;
+                let returns = api::list::<OrderReturn>(&api, &returns_path(&order)).await?;
+                let reasons = if reads_reasons {
+                    api::list::<ReturnReason>(&api, "/return_reasons").await?
+                } else {
+                    Vec::new()
+                };
+                Ok((shipped, returns, reasons))
+            }
+        });
+        view! {
+            <div class="stack divider">
+                <h3>{t("returns.create")}</h3>
+                {loaded.view_as(None, t("returns.create_loading"), t("returns.create_error"), move |(shipped, returns, reasons): (Vec<Fulfillment>, Vec<OrderReturn>, Vec<ReturnReason>)| {
+                    let items = returnable(&shipped, &returns, &lines.get_value());
+                    if items.is_empty() {
+                        return view! {
+                            <p class="eu-label">{t("returns.none_yet")}</p>
+                            <div class="actions">
+                                <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                            </div>
+                        }.into_any();
+                    }
+                    let form = CreateReturn::new(&items);
+                    if let Some(first) = items.first() {
+                        focus_later(format!("return-qty-{}", first.fulfillment_item_id));
+                    }
+                    let reason_options = reasons.iter().map(|reason| (reason.id.clone(), reason.name.clone())).collect::<Vec<_>>();
+                    let show_reason = reads_reasons && !reason_options.is_empty();
+                    let rows = items.into_iter().map(|item| {
+                        let value = form.qty.get_value().get(&item.fulfillment_item_id).copied().unwrap_or_else(|| RwSignal::new(item.left.to_string()));
+                        let label = format!("{} {}", t("transfer.quantity_of"), item.name);
+                        let left = format!("{} {}", t("returns.returnable"), item.left);
+                        view! {
+                            <div class="variant-field">
+                                <TextField id=format!("return-qty-{}", item.fulfillment_item_id) label=label value=value kind="number" disabled=self.busy error=error_for(form.errors, item.fulfillment_item_id.clone())/>
+                                <span class="eu-label num">{left}</span>
+                            </div>
+                        }
+                    }).collect_view();
+                    view! {
+                        <form class="stack" aria-label=t("returns.create") novalidate on:submit=move |event| {
+                            event.prevent_default();
+                            if let Some(call) = form.call(&self.order.get_value()) {
+                                self.send(call, t("returns.created").into(), t("returns.create_error"), Some((form.errors, form.error)));
+                            }
+                        }>
+                            <Banner message=form.error/>
+                            <p class="eu-label">{t("returns.create_help")}</p>
+                            {rows}
+                            {show_reason.then(|| view! {
+                                <Select id="return-reason" label=t("returns.reason") value=form.reason options=Signal::from(reason_options.clone()) blank=t("returns.reason_blank") disabled=self.busy/>
+                            })}
+                            <TextField id="return-note" label=t("returns.note") value=form.memo disabled=self.busy/>
+                            <div class="actions">
+                                <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                                <Button submit=true disabled=self.busy>{t("returns.create")}</Button>
+                            </div>
+                        </form>
+                    }.into_any()
+                })}
+                <Show when=move || !loaded.state.with(|state| matches!(state, Some(Ok(_))))>
+                    <div class="actions">
+                        <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                    </div>
+                </Show>
+            </div>
+        }
+    }
+
+    fn receive_form(self, id: String, lines: StoredValue<Vec<Line>>) -> impl IntoView {
+        let record = self.list.state.with_untracked(|state| {
+            state
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|rows| rows.iter().find(|row| row.id == id).cloned())
+        });
+        view! {
+            <div class="stack divider">
+                <h3>{t("returns.receive")}</h3>
+                {record.map(|record| {
+                    let form = ReceiveReturn::new(&record);
+                    let rows = record.lines.iter().filter(|line| line.received_quantity < line.quantity).map(|line| {
+                        let left = line.quantity - line.received_quantity;
+                        let qty = form.qty.get_value().get(&line.id).copied().unwrap();
+                        let resell = form.resell.get_value().get(&line.id).copied().unwrap();
+                        let name = lines.with_value(|lines| lines.iter().find(|row| row.id == line.line_item_id).map(|row| variant_label(&row.name, &row.options_text)).unwrap_or_else(|| line.line_item_id.clone()));
+                        view! {
+                            <div class="variant-field">
+                                <TextField id=format!("receive-qty-{}", line.id) label=format!("{} {}", t("transfer.quantity_of"), name) value=qty kind="number" disabled=self.busy error=error_for(form.errors, line.id.clone())/>
+                                <span class="eu-label num">{format!("{} {}", t("returns.remaining"), left)}</span>
+                                <label class="check">
+                                    <input type="checkbox" prop:checked=move || resell.get() on:change=move |event| resell.set(event_target_checked(&event)) disabled=move || self.busy.get()/>
+                                    <span>{t("returns.resellable")}</span>
+                                </label>
+                            </div>
+                        }
+                    }).collect_view();
+                    let id = record.id.clone();
+                    view! {
+                        <form class="stack" aria-label=t("returns.receive") novalidate on:submit=move |event| {
+                            event.prevent_default();
+                            if let Some(call) = form.call(&self.order.get_value(), &id) {
+                                self.send(call, t("returns.received").into(), t("returns.receive_error"), Some((form.errors, form.error)));
+                            }
+                        }>
+                            <Banner message=form.error/>
+                            <p class="eu-label">{t("returns.receive_help")}</p>
+                            {rows}
+                            <div class="actions">
+                                <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                                <Button submit=true disabled=self.busy>{t("returns.receive")}</Button>
+                            </div>
+                        </form>
+                    }
+                })}
+            </div>
+        }
+    }
+
+    fn refund_form(self, id: String, order: StoredValue<Order>) -> impl IntoView {
+        let record = self.list.state.with_untracked(|state| {
+            state
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|rows| rows.iter().find(|row| row.id == id).cloned())
+        });
+        let customer = load_with(self.api.get_value(), {
+            let permissions = self.permissions;
+            move |api| {
+                let order = order.get_value();
+                let permissions = permissions.get_value();
+                async move { order_has_customer(&api, &permissions, &order).await }
+            }
+        });
+        view! {
+            <div class="stack divider">
+                <h3>{t("returns.refund")}</h3>
+                {customer.view_as(None, t("returns.refund_loading"), t("returns.refund_error"), move |has_customer: bool| {
+                    let Some(record) = record.clone() else { return ().into_any() };
+                    let form = RefundReturn::new(&record);
+                    let confirm = RwSignal::new(false);
+                    let confirm_text = RwSignal::new(String::new());
+                    let amount = form.amount;
+                    let method = form.method;
+                    let currency = record.currency.clone();
+                    let refundable = format_money(&record.refundable_total, &currency);
+                    let help = t("returns.refund_help").replace("{refundable}", &refundable);
+                    let id = record.id.clone();
+                    view! {
+                        <form class="stack" aria-label=t("returns.refund") novalidate on:submit={
+                            let record = record.clone();
+                            let currency = currency.clone();
+                            move |event| {
+                                event.prevent_default();
+                                if let Some(checked) = form.check(&record) {
+                                    let way = if method.get_untracked() == "store_credit" {
+                                        t("returns.store_credit")
+                                    } else {
+                                        t("returns.original")
+                                    };
+                                    confirm_text.set(
+                                        t("returns.refund_confirm")
+                                            .replace("{amount}", &format_money(&checked, &currency))
+                                            .replace("{original payment / store credit}", way),
+                                    );
+                                    confirm.set(true);
+                                }
+                            }
+                        }>
+                            <Banner message=form.error/>
+                            <p class="eu-label">{help}</p>
+                            <TextField id="return-refund-amount" label=t("order.amount") value=amount disabled=self.busy error=error_for(form.errors, "amount")/>
+                            {has_customer.then(|| view! {
+                                <Choices name="return-refund-method" legend=t("returns.method") value=method choices=vec![("original_payment", t("returns.original")), ("store_credit", t("returns.store_credit"))] disabled=self.busy/>
+                            })}
+                            <div class="actions">
+                                <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                                <Button submit=true disabled=self.busy>{t("returns.refund")}</Button>
+                            </div>
+                        </form>
+                        {move || view! {
+                            <ConfirmDialog
+                                open=confirm
+                                title=t("returns.refund")
+                                message=confirm_text.get()
+                                confirm_label=t("returns.refund")
+                                dismiss_label=t("returns.hold")
+                                destructive=true
+                                on_confirm=Callback::new({
+                                    let id = id.clone();
+                                    let record = record.clone();
+                                    move |()| {
+                                        if let Some(call) = form.call(&self.order.get_value(), &id, &record) {
+                                            self.send(call, t("returns.refunded").into(), t("returns.refund_error"), Some((form.errors, form.error)));
+                                        }
+                                    }
+                                })
+                            />
+                        }}
+                    }.into_any()
+                })}
+                <Show when=move || !customer.state.with(|state| matches!(state, Some(Ok(_))))>
+                    <div class="actions">
+                        <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
+                    </div>
+                </Show>
+            </div>
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CreateReturn {
+    qty: StoredValue<std::collections::BTreeMap<String, RwSignal<String>>>,
+    reason: RwSignal<String>,
+    memo: RwSignal<String>,
+    errors: RwSignal<Fields>,
+    error: RwSignal<Option<String>>,
+}
+
+impl CreateReturn {
+    pub fn new(items: &[Returnable]) -> Self {
+        Self {
+            qty: StoredValue::new(
+                items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.fulfillment_item_id.clone(),
+                            RwSignal::new(item.left.to_string()),
+                        )
+                    })
+                    .collect(),
+            ),
+            reason: RwSignal::new(String::new()),
+            memo: RwSignal::new(String::new()),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn call(self, order: &str) -> Option<Call> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let mut items = Vec::new();
+        let mut found = Fields::new();
+        self.qty.with_value(|qty| {
+            for (id, value) in qty {
+                match whole(&value.get_untracked()) {
+                    Some(quantity) if quantity >= 0 => {
+                        if quantity > 0 {
+                            items.push(json!({ "fulfillment_item_id": id, "quantity": quantity }));
+                        }
+                    }
+                    _ => {
+                        found.insert(id.clone(), t("returns.quantity_invalid").into());
+                    }
+                }
+            }
+        });
+        if items.is_empty() && found.is_empty() {
+            self.error.set(Some(t("returns.nothing").into()));
+            return None;
+        }
+        if invalid(self.errors, self.error, found, t("returns.create_error")) {
+            return None;
+        }
+        let reason = self.reason.get_untracked();
+        Some(Call::new(
+            "POST",
+            returns_path(order),
+            Some(json!({
+                "items": items,
+                "reason_id": optional(&reason),
+                "memo": optional(&self.memo.get_untracked()),
+            })),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ReceiveReturn {
+    qty: StoredValue<std::collections::BTreeMap<String, RwSignal<String>>>,
+    resell: StoredValue<std::collections::BTreeMap<String, RwSignal<bool>>>,
+    left: StoredValue<std::collections::BTreeMap<String, i32>>,
+    errors: RwSignal<Fields>,
+    error: RwSignal<Option<String>>,
+}
+
+impl ReceiveReturn {
+    pub fn new(record: &OrderReturn) -> Self {
+        let open: Vec<_> = record
+            .lines
+            .iter()
+            .filter(|line| line.received_quantity < line.quantity)
+            .collect();
+        Self {
+            qty: StoredValue::new(
+                open.iter()
+                    .map(|line| {
+                        (
+                            line.id.clone(),
+                            RwSignal::new((line.quantity - line.received_quantity).to_string()),
+                        )
+                    })
+                    .collect(),
+            ),
+            resell: StoredValue::new(
+                open.iter()
+                    .map(|line| (line.id.clone(), RwSignal::new(true)))
+                    .collect(),
+            ),
+            left: StoredValue::new(
+                open.iter()
+                    .map(|line| (line.id.clone(), line.quantity - line.received_quantity))
+                    .collect(),
+            ),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn call(self, order: &str, id: &str) -> Option<Call> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        let mut items = Vec::new();
+        let mut found = Fields::new();
+        self.qty.with_value(|qty| {
+            self.left.with_value(|left| {
+                self.resell.with_value(|resell| {
+                    for (line, value) in qty {
+                        let max = left.get(line).copied().unwrap_or(0);
+                        match whole(&value.get_untracked()) {
+                            Some(quantity) if (0..=max).contains(&quantity) => {
+                                if quantity > 0 {
+                                    items.push(json!({
+                                        "line_id": line,
+                                        "quantity": quantity,
+                                        "resellable": resell.get(line).is_none_or(|flag| flag.get_untracked()),
+                                    }));
+                                }
+                            }
+                            _ => {
+                                found.insert(line.clone(), t("fulfillment.quantity_invalid").replace("{max}", &max.to_string()));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        if items.is_empty() && found.is_empty() {
+            self.error.set(Some(t("returns.receive_nothing").into()));
+            return None;
+        }
+        if invalid(self.errors, self.error, found, t("returns.receive_error")) {
+            return None;
+        }
+        Some(Call::new(
+            "POST",
+            return_path(order, id, "receive"),
+            Some(json!({ "items": items })),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RefundReturn {
+    pub amount: RwSignal<String>,
+    pub method: RwSignal<&'static str>,
+    errors: RwSignal<Fields>,
+    error: RwSignal<Option<String>>,
+}
+
+impl RefundReturn {
+    pub fn new(record: &OrderReturn) -> Self {
+        Self {
+            amount: RwSignal::new(record.refundable_total.clone()),
+            method: RwSignal::new("original_payment"),
+            errors: RwSignal::new(Fields::new()),
+            error: RwSignal::new(None),
+        }
+    }
+
+    pub fn check(self, record: &OrderReturn) -> Option<String> {
+        self.errors.set(Fields::new());
+        self.error.set(None);
+        match amount_like(&self.amount.get_untracked(), &record.refundable_total) {
+            Some(amount) if compare(&amount, &record.refundable_total).is_le() => Some(amount),
+            Some(_) => {
+                self.errors.set(Fields::from([(
+                    "amount".into(),
+                    t("returns.refund_exceeds").into(),
+                )]));
+                self.error.set(Some(t("returns.refund_error").into()));
+                None
+            }
+            None => {
+                self.errors.set(Fields::from([(
+                    "amount".into(),
+                    t("payment.amount_invalid").into(),
+                )]));
+                self.error.set(Some(t("returns.refund_error").into()));
+                None
+            }
+        }
+    }
+
+    pub fn call(self, order: &str, id: &str, record: &OrderReturn) -> Option<Call> {
+        let amount = self.check(record)?;
+        Some(Call::new(
+            "POST",
+            return_path(order, id, "refund"),
+            Some(json!({ "amount": amount, "refund_method": self.method.get_untracked() })),
+        ))
     }
 }

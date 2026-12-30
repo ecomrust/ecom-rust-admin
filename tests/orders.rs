@@ -5,10 +5,11 @@ use ecom_dashboard_core::{Permissions, navigation};
 use ecom_rust_admin::api::{Context, Retries, products};
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::orders::{
-    AmountForm, FulfillForm, Fulfillment, FulfillmentPanel, Order, Payment, PaymentAction,
-    TrackingForm, amount_like, cancel, cancel_refusal, fulfillment_error, fulfillment_summary,
-    fulfillments, open_panel, order_rows, orders, payment_error, payment_list, payment_notice,
-    payments, refund_rows, refunds, stale,
+    AmountForm, CreateReturn, FulfillForm, Fulfillment, FulfillmentPanel, Order, OrderReturn,
+    Payment, PaymentAction, ReceiveReturn, RefundReturn, TrackingForm, amount_like, cancel,
+    cancel_refusal, fulfillment_error, fulfillment_summary, fulfillments, open_panel, order_rows,
+    orders, payment_error, payment_list, payment_notice, payments, refund_rows, refunds,
+    return_error, returnable, stale,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -885,4 +886,140 @@ fn typed_totals_add_up_to_the_total() {
     plain["additional_tax_total"] = json!("0.00");
     let html = Owner::new().with(|| parse(plain).totals().view().to_html());
     assert!(html.contains("No discounts, fees, or taxes on this order."));
+}
+
+fn shipped_item() -> Fulfillment {
+    let mut value = fulfillment("fulfilled", "shipping");
+    value["items"] = json!([
+        { "id": "fi1", "line_item_id": "l1", "variant_id": "v1", "name": "Shirt", "quantity": 2, "status": "shipped" }
+    ]);
+    shipment(value)
+}
+
+fn sample_return(status: &str, quantity: i32) -> OrderReturn {
+    serde_json::from_value(json!({
+        "id": "r1", "number": "RET1", "status": status, "currency": "USD",
+        "refund_total": "25.00", "refundable_total": "25.00", "restocked": 0,
+        "lines": [{ "id": "rl1", "fulfillment_item_id": "fi1", "line_item_id": "l1",
+            "quantity": quantity, "received_quantity": 0, "resellable_quantity": 0 }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_partial_receipt_still_offers_receive() {
+    let mut record = sample_return("received", 2);
+    record.lines[0].received_quantity = 1;
+    assert!(record.open_receive());
+    record.lines[0].received_quantity = 2;
+    assert!(!record.open_receive());
+}
+
+#[test]
+fn returnable_units_ignore_canceled_returns() {
+    let lines = parse(order("a", "placed", "paid")).items;
+    let open = sample_return("requested", 1);
+    let left = returnable(&[shipped_item()], &[open], &lines);
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        (left[0].fulfillment_item_id.as_str(), left[0].left),
+        ("fi1", 1)
+    );
+    let canceled = sample_return("canceled", 2);
+    let left = returnable(&[shipped_item()], &[canceled], &lines);
+    assert_eq!(left[0].left, 2);
+}
+
+#[test]
+fn creating_a_return_sends_shipped_item_quantities() {
+    Owner::new().with(|| {
+        let lines = parse(order("a", "placed", "paid")).items;
+        let items = returnable(&[shipped_item()], &[], &lines);
+        let form = CreateReturn::new(&items);
+        let call = form.call("a").unwrap();
+        assert_eq!(call.path, "/orders/a/returns");
+        assert_eq!(
+            call.body.unwrap()["items"],
+            json!([{ "fulfillment_item_id": "fi1", "quantity": 2 }])
+        );
+    });
+}
+
+#[test]
+fn receiving_a_return_marks_units_resellable() {
+    Owner::new().with(|| {
+        let form = ReceiveReturn::new(&sample_return("approved", 2));
+        let call = form.call("a", "r1").unwrap();
+        assert_eq!(call.path, "/orders/a/returns/r1/receive");
+        assert_eq!(
+            call.body.unwrap()["items"],
+            json!([{ "line_id": "rl1", "quantity": 2, "resellable": true }])
+        );
+    });
+}
+
+#[test]
+fn refunding_a_return_defaults_to_the_refundable_total() {
+    Owner::new().with(|| {
+        let record = sample_return("received", 1);
+        let form = RefundReturn::new(&record);
+        assert_eq!(form.amount.get_untracked(), "25.00");
+        form.amount.set("30.00".into());
+        assert!(form.call("a", "r1", &record).is_none());
+        form.amount.set("25.00".into());
+        let call = form.call("a", "r1", &record).unwrap();
+        assert_eq!(call.path, "/orders/a/returns/r1/refund");
+        assert_eq!(
+            call.body.unwrap(),
+            json!({ "amount": "25.00", "refund_method": "original_payment" })
+        );
+    });
+}
+
+#[test]
+fn return_refusals_use_their_copy() {
+    let err = ecom_dashboard_core::ClientError::Api {
+        status: 422,
+        code: "quantity_exceeds_returnable".into(),
+        message: "too many".into(),
+        fields: Default::default(),
+        details: json!({}),
+    };
+    assert_eq!(
+        return_error(&err, t("returns.create_error"), &[]),
+        t("error.quantity_exceeds_returnable")
+    );
+}
+
+#[test]
+fn a_retried_return_refund_reuses_its_key() {
+    let (fake, client) = signed_in();
+    let api = client.store("s1");
+    fake.drop_next("POST /orders/a/returns/r1/refund");
+    fake.reply(
+        "POST /orders/a/returns/r1/refund",
+        200,
+        json!({
+            "id": "r1", "number": "RET1", "status": "received", "currency": "USD",
+            "refund_total": "25.00", "refundable_total": "0.00", "settlement_status": "pending",
+            "lines": []
+        }),
+    );
+    Owner::new().with(|| {
+        let retries = Retries::new();
+        let record = sample_return("received", 1);
+        let call = RefundReturn::new(&record).call("a", "r1", &record).unwrap();
+        assert!(block_on(retries.send::<OrderReturn>(&api, call.clone())).is_err());
+        let done = block_on(retries.send::<OrderReturn>(&api, call)).unwrap();
+        assert_eq!(done.settlement_status.as_deref(), Some("pending"));
+        let keys: Vec<_> = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.url.contains("/returns/r1/refund"))
+            .map(|call| call.header("Idempotency-Key").unwrap().to_owned())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+    });
 }
