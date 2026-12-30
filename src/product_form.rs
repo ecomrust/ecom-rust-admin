@@ -44,6 +44,7 @@ pub struct ProductForm {
     pub description: RwSignal<String>,
     pub category_ids: RwSignal<Vec<String>>,
     pub tax_category: RwSignal<String>,
+    pub delivery_profile: RwSignal<String>,
     pub option_types: StoredValue<Vec<OptionType>>,
     /// Option types this product offers, in the order staff added them.
     pub offered: RwSignal<Vec<String>>,
@@ -325,6 +326,7 @@ impl ProductForm {
             slug: text(|p| p.slug.clone()),
             description: text(|p| p.description.clone().unwrap_or_default()),
             tax_category: text(|p| p.tax_category_id.clone().unwrap_or_default()),
+            delivery_profile: text(|p| p.delivery_profile_id.clone().unwrap_or_default()),
             category_ids: RwSignal::new(
                 product
                     .as_ref()
@@ -497,6 +499,9 @@ impl ProductForm {
         if let Some(category) = optional(&self.tax_category.get_untracked()) {
             body["tax_category_id"] = json!(category);
         }
+        if let Some(profile) = optional(&self.delivery_profile.get_untracked()) {
+            body["delivery_profile_id"] = json!(profile);
+        }
         Call::new("POST", "/products", Some(body))
     }
 
@@ -521,6 +526,10 @@ impl ProductForm {
         let tax = self.tax_category.get_untracked();
         if optional(&tax) != saved.tax_category_id.as_deref() {
             body.insert("tax_category_id".into(), json!(optional(&tax)));
+        }
+        let profile = self.delivery_profile.get_untracked();
+        if optional(&profile) != saved.delivery_profile_id.as_deref() {
+            body.insert("delivery_profile_id".into(), json!(optional(&profile)));
         }
         (!body.is_empty()).then(|| {
             Call::new(
@@ -559,7 +568,13 @@ impl ProductForm {
                 (alt != media.saved_alt.get_untracked()).then_some((media, alt))
             })
             .collect();
-        let fields = [self.name, self.slug, self.description, self.tax_category];
+        let fields = [
+            self.name,
+            self.slug,
+            self.description,
+            self.tax_category,
+            self.delivery_profile,
+        ];
         let sent = fields.map(|field| field.get_untracked());
         let categories = self.category_ids.get_untracked();
         let accept = |product: Product| {
@@ -568,6 +583,7 @@ impl ProductForm {
                 product.slug.clone(),
                 product.description.clone().unwrap_or_default(),
                 product.tax_category_id.clone().unwrap_or_default(),
+                product.delivery_profile_id.clone().unwrap_or_default(),
             ];
             for ((field, sent), saved) in fields.into_iter().zip(&sent).zip(saved) {
                 settle(field, sent, saved);
