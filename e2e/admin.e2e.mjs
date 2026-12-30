@@ -2477,8 +2477,17 @@ async function customers({ store, base, shopper, variant, method }) {
   assert.deepEqual([office.is_default_billing, office.is_default_shipping], [true, true]);
   assert.ok(!(await page.eval((s) => document.querySelector(s).innerText.includes("Default"), entry("Home"))));
 
+  await page.click("Add address", book);
+  await fillAddress({ ...home, label: "Office", address1: "9 Oak" });
+  await page.click("Save address");
+  await page.see("Address saved.");
+  const kept = await saved();
+  assert.equal(kept.length, 2);
+  assert.equal(kept.find((a) => a.id === office.id).is_default_shipping, true);
+
   await page.click("Edit address Home");
   await until("address editor", async () => (await page.value("#address-city")) === "Austin");
+  assert.equal(await page.eval(() => document.querySelector('button[aria-label="Edit address Office"]').disabled), true);
   await page.fill("#address-city", "Dallas");
   await page.fill("#address-address2", "Unit 2");
   await page.click("Save address");
@@ -2641,8 +2650,10 @@ async function customers({ store, base, shopper, variant, method }) {
   await confirm("Delete customer", removeCustomer);
   await page.see("Could not delete this customer.");
   await page.intercepting(null);
+  await page.losing((req) => req.method === "DELETE" && req.url.endsWith(`/customers/${mina.id}`));
   await confirm("Delete customer", removeCustomer);
   await page.see("Customer deleted.");
+  await page.losing(null);
   await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
   await page.see("25 items");
   await page.gone("mina@example.com");

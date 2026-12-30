@@ -4,7 +4,7 @@ use common::{Fake, signed_in};
 use ecom_dashboard_core::{Permissions, StoreClient};
 use ecom_rust_admin::customers::{
     Address, AddressForm, Customer, CustomerForm, address_summary, customer_rows, customers_path,
-    delete_error, orders_path, profile,
+    delete_action, delete_error, orders_path, profile,
 };
 use ecom_rust_admin::locale::t;
 use futures_executor::block_on;
@@ -145,6 +145,20 @@ fn only_deletable_customers_offer_delete() {
         c.can_be_deleted = true;
         assert!(c.can_delete(&writer));
         assert!(!c.can_delete(&perms(&["read_customers"])));
+        let action = |c: Customer, keys: &[&str]| {
+            delete_action(
+                RwSignal::new(c),
+                std::sync::Arc::new(perms(keys)),
+                false.into(),
+                false.into(),
+                RwSignal::new(false),
+            )
+            .to_html()
+        };
+        let writer = ["read_customers", "write_customers"];
+        assert!(action(c.clone(), &writer).contains("Delete customer"));
+        assert!(!action(c, &["read_customers"]).contains("Delete customer"));
+        assert!(!action(parse(customer()), &writer).contains("Delete customer"));
 
         fake.reply(
             "DELETE /customers/c1",
@@ -220,6 +234,9 @@ fn adds_an_address() {
             t("taxes.country_invalid")
         );
         form.inputs.get("country_code").set("us".into());
+        let plain = form.call("c1").unwrap().body.unwrap();
+        assert!(plain.get("is_default_billing").is_none());
+        assert!(plain.get("is_default_shipping").is_none());
         form.default.set(true);
         fake.reply(
             "POST /customers/c1/addresses",
@@ -277,6 +294,86 @@ fn address_edits_keep_untouched_values() {
             form.call("c1").unwrap().body.unwrap(),
             json!({ "city": "Dallas", "country_code": "CA", "state_code": "TX",
                 "is_default_billing": true, "is_default_shipping": true })
+        );
+    });
+}
+
+#[test]
+fn a_retried_save_keeps_other_peoples_edits() {
+    run(|fake, api| {
+        let form = CustomerForm::new(Some(&parse(customer())));
+        form.inputs.get("phone").set("555-0199".into());
+        let mut now = customer();
+        now["first_name"] = json!("Newer");
+        fake.reply(
+            "PATCH /customers/c1",
+            503,
+            json!({ "error": { "code": "unavailable", "message": "later" } }),
+        );
+        fake.reply("GET /customers/c1", 200, now.clone());
+        assert_eq!(
+            block_on(form.save(&api)).unwrap_err(),
+            Some(parse(now.clone()))
+        );
+        assert_eq!(
+            form.call().unwrap().body.unwrap(),
+            json!({ "phone": "555-0199" })
+        );
+
+        // A write that landed moves its own field on, so undoing it is sent.
+        now["phone"] = json!("555-0199");
+        fake.drop_next("PATCH /customers/c1");
+        fake.reply("GET /customers/c1", 200, now);
+        assert!(block_on(form.save(&api)).is_err());
+        form.inputs.get("phone").set("555-0100".into());
+        assert_eq!(
+            form.call().unwrap().body.unwrap(),
+            json!({ "phone": "555-0100" })
+        );
+
+        let stored: Address = serde_json::from_value(address()).unwrap();
+        let form = AddressForm::new(Some(&stored), false);
+        form.inputs.get("city").set("Dallas".into());
+        let mut now = address();
+        now["address1"] = json!("2 Main");
+        now["is_default_billing"] = json!(false);
+        now["is_default_shipping"] = json!(false);
+        fake.drop_next("PATCH /customers/c1/addresses/a1");
+        fake.reply("GET /customers/c1/addresses/a1", 200, now.clone());
+        assert!(block_on(form.submit(&api, "c1")).is_err());
+        assert_eq!(
+            form.call("c1").unwrap().body.unwrap(),
+            json!({ "city": "Dallas" })
+        );
+
+        now["city"] = json!("Dallas");
+        fake.drop_next("PATCH /customers/c1/addresses/a1");
+        fake.reply("GET /customers/c1/addresses/a1", 200, now);
+        assert!(block_on(form.submit(&api, "c1")).is_err());
+        form.inputs.get("city").set("Austin".into());
+        assert_eq!(
+            form.call("c1").unwrap().body.unwrap(),
+            json!({ "city": "Austin" })
+        );
+    });
+}
+
+#[test]
+fn changing_the_state_clears_a_stored_state_name() {
+    run(|_, _| {
+        let mut stored: Address = serde_json::from_value(address()).unwrap();
+        stored.state_code = None;
+        stored.state_name = Some("Texas".into());
+        let form = AddressForm::new(Some(&stored), false);
+        form.inputs.get("city").set("Dallas".into());
+        assert_eq!(
+            form.call("c1").unwrap().body.unwrap(),
+            json!({ "city": "Dallas" })
+        );
+        form.inputs.get("state_code").set("CA".into());
+        assert_eq!(
+            form.call("c1").unwrap().body.unwrap(),
+            json!({ "city": "Dallas", "state_code": "CA", "state_name": null })
         );
     });
 }

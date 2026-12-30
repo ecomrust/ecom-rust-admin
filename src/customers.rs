@@ -267,14 +267,43 @@ impl CustomerForm {
     }
 
     pub async fn submit(self, api: &StoreClient) -> Option<Customer> {
-        let call = self.call()?;
+        self.save(api).await.ok()
+    }
+
+    /// Saves the form. A failure whose outcome is unknown carries the reread customer.
+    pub async fn save(self, api: &StoreClient) -> Result<Customer, Option<Customer>> {
+        let call = self.call().ok_or(None)?;
         if call.body == Some(json!({})) {
-            return self.editing.get_value();
+            return self.editing.get_value().ok_or(None);
         }
-        call.send::<Customer>(api)
-            .await
-            .map_err(|err| self.inputs.refuse(&err, t("customers.save_error")))
-            .ok()
+        let err = match call.send::<Customer>(api).await {
+            Ok(next) => return Ok(next),
+            Err(err) => err,
+        };
+        self.inputs.refuse(&err, t("customers.save_error"));
+        if call.method != "PATCH" || !api::unsettled(&err) {
+            return Err(None);
+        }
+        let now = api.get::<Customer>(&call.path).await.map_err(|_| None)?;
+        let sent = |key: &str| call.body.as_ref().is_some_and(|b| b.get(key).is_some());
+        // Only the sent fields move on, so a retry leaves others' changes alone.
+        self.editing.try_update_value(|editing| {
+            if let Some(base) = editing {
+                if sent("email") {
+                    base.email.clone_from(&now.email);
+                }
+                if sent("first_name") {
+                    base.first_name.clone_from(&now.first_name);
+                }
+                if sent("last_name") {
+                    base.last_name.clone_from(&now.last_name);
+                }
+                if sent("phone") {
+                    base.phone.clone_from(&now.phone);
+                }
+            }
+        });
+        Err(Some(now))
     }
 
     pub fn fields(self, busy: Signal<bool>) -> impl IntoView + use<> {
@@ -496,6 +525,26 @@ pub fn profile(c: &Customer, timezone: &str) -> impl IntoView + use<> {
     }
 }
 
+/// Delete customer, shown only while the customer can be deleted.
+pub fn delete_action(
+    customer: RwSignal<Customer>,
+    permissions: std::sync::Arc<Permissions>,
+    working: Signal<bool>,
+    deleting: Signal<bool>,
+    confirm: RwSignal<bool>,
+) -> impl IntoView + use<> {
+    let deletable = Memo::new(move |_| customer.with(|c| c.can_delete(&permissions)));
+    view! {
+        <Show when=move || deletable.get()>
+            <div class="actions start divider">
+                <Button variant=ButtonVariant::Destructive disabled=working loading=deleting on_click=Callback::new(move |_| confirm.set(true))>
+                    {t("customers.delete")}
+                </Button>
+            </div>
+        </Show>
+    }
+}
+
 pub fn delete_error(err: &ClientError) -> String {
     known_error(
         err,
@@ -576,6 +625,47 @@ impl Address {
         .collect()
     }
 
+    /// Takes the reread values of the fields a lost write sent.
+    fn advance(&mut self, now: &Address, sent: impl Fn(&str) -> bool) {
+        if sent("label") {
+            self.label.clone_from(&now.label);
+        }
+        if sent("first_name") {
+            self.first_name.clone_from(&now.first_name);
+        }
+        if sent("last_name") {
+            self.last_name.clone_from(&now.last_name);
+        }
+        if sent("address1") {
+            self.address1.clone_from(&now.address1);
+        }
+        if sent("address2") {
+            self.address2.clone_from(&now.address2);
+        }
+        if sent("city") {
+            self.city.clone_from(&now.city);
+        }
+        if sent("postal_code") {
+            self.postal_code.clone_from(&now.postal_code);
+        }
+        if sent("country_code") {
+            self.country_code.clone_from(&now.country_code);
+        }
+        if sent("state_code") {
+            self.state_code.clone_from(&now.state_code);
+        }
+        if sent("state_name") {
+            self.state_name.clone_from(&now.state_name);
+        }
+        if sent("is_default_billing") {
+            self.is_default_billing.clone_from(&now.is_default_billing);
+        }
+        if sent("is_default_shipping") {
+            self.is_default_shipping
+                .clone_from(&now.is_default_shipping);
+        }
+    }
+
     fn values(&self) -> [&str; 9] {
         [
             text(&self.label),
@@ -644,7 +734,11 @@ impl AddressForm {
             Some(a) => self.inputs.body(Some(&a.values()), banner)?,
             None => self.inputs.body(None, banner)?,
         };
-        if stored.as_ref().is_none_or(|a| a.is_default() != default) {
+        // A create that repeats a saved address reuses it, so false would clear its default.
+        if stored
+            .as_ref()
+            .map_or(default, |a| a.is_default() != default)
+        {
             body.insert("is_default_billing".into(), json!(default));
             body.insert("is_default_shipping".into(), json!(default));
         }
@@ -659,6 +753,9 @@ impl AddressForm {
         if body.contains_key("country_code") {
             let state = self.inputs.get("state_code").get_untracked();
             body.insert("state_code".into(), json!(optional(&state)));
+        }
+        if body.contains_key("state_code") && stored.state_name.is_some() {
+            body.insert("state_name".into(), Value::Null);
         }
         Some(Call::new(
             "PATCH",
@@ -676,13 +773,23 @@ impl AddressForm {
         if call.body == Some(json!({})) {
             return Ok(false);
         }
-        call.send::<Address>(api)
-            .await
-            .map(|_| true)
-            .map_err(|err| {
-                self.inputs.refuse(&err, t("address.save_error"));
-                Some(err)
-            })
+        let err = match call.send::<Address>(api).await {
+            Ok(_) => return Ok(true),
+            Err(err) => err,
+        };
+        self.inputs.refuse(&err, t("address.save_error"));
+        if call.method == "PATCH"
+            && api::unsettled(&err)
+            && let Ok(now) = api.get::<Address>(&call.path).await
+        {
+            let sent = |key: &str| call.body.as_ref().is_some_and(|b| b.get(key).is_some());
+            self.editing.try_update_value(|editing| {
+                if let Some(base) = editing {
+                    base.advance(&now, sent);
+                }
+            });
+        }
+        Err(Some(err))
     }
 
     pub fn fields(self, busy: Signal<bool>) -> impl IntoView + use<> {
@@ -768,6 +875,7 @@ pub fn customer_page(ctx: RouteCtx) -> impl IntoView {
                     book_error: RwSignal::new(None),
                     book_notice: RwSignal::new(None),
                     writable: can_write(&tenant.permissions),
+                    permissions: StoredValue::new(tenant.permissions.clone()),
                 }
                 .view()
             })}
@@ -808,6 +916,7 @@ struct Detail {
     book_error: RwSignal<Option<String>>,
     book_notice: RwSignal<Option<String>>,
     writable: bool,
+    permissions: StoredValue<std::sync::Arc<Permissions>>,
 }
 
 impl Detail {
@@ -835,29 +944,23 @@ impl Detail {
     }
 
     fn save(self, form: CustomerForm) {
-        let Some((api, id)) = self.start(Write::Profile) else {
+        let Some((api, _)) = self.start(Write::Profile) else {
             return;
         };
         spawn_write(async move {
-            let next = form.submit(&api).await;
+            let next = form.save(&api).await;
             if self.busy.is_disposed() {
                 return;
             }
             match next {
-                Some(next) => {
+                Ok(next) => {
                     self.customer.set(next);
                     self.editing.set(false);
                     self.notice.set(Some(saved(t("customers.record"))));
                     focus_later("customer-header".into());
                 }
-                // A lost answer may still have saved the profile.
-                None if form.inputs.errors.with_untracked(Fields::is_empty) => {
-                    if let Ok(now) = api.get::<Customer>(&customer_path(&id)).await {
-                        form.editing.try_set_value(Some(now.clone()));
-                        self.customer.try_set(now);
-                    }
-                }
-                None => {}
+                Err(Some(now)) => self.customer.set(now),
+                Err(None) => {}
             }
             self.busy.try_set(None);
         });
@@ -878,18 +981,33 @@ impl Detail {
             if self.busy.is_disposed() {
                 return;
             }
+            let leave = move || {
+                self.nav.try_with_value(|ctx| ctx.navigate(gone));
+            };
             let Err(err) = result else {
-                self.nav.with_value(|ctx| ctx.navigate(gone));
+                leave();
                 return;
             };
+            // A lost answer may follow a delete that went through.
+            if err.code() == "not_found" {
+                leave();
+                return;
+            }
             if err.code() == "customer_has_orders" {
                 self.customer.update(|c| c.can_be_deleted = false);
                 if let Some(orders) = self.orders {
                     orders.replace(api::list(&api, &orders_path(&id)).await);
                 }
             }
-            if let Ok(now) = api.get::<Customer>(&path).await {
-                self.customer.try_set(now);
+            match api.get::<Customer>(&path).await {
+                Ok(now) => {
+                    self.customer.try_set(now);
+                }
+                Err(missing) if missing.code() == "not_found" => {
+                    leave();
+                    return;
+                }
+                Err(_) => {}
             }
             self.error.try_set(Some(delete_error(&err)));
             self.busy.try_set(None);
@@ -924,15 +1042,7 @@ impl Detail {
                     self.book_error.try_set(Some(t("address.gone").into()));
                     focus_later("customer-addresses".into());
                 }
-                Err(Some(err)) if api::unsettled(&err) => {
-                    let book = api::list::<Address>(&api, &addresses_path(&id)).await;
-                    if let (Ok(book), Some(Some(before))) = (&book, form.editing.try_get_value())
-                        && let Some(now) = book.iter().find(|a| a.id == before.id)
-                    {
-                        form.editing.try_set_value(Some(now.clone()));
-                    }
-                    self.addresses.replace(book);
-                }
+                Err(Some(err)) if api::unsettled(&err) => self.reread_book(&api, &id).await,
                 Err(_) => {}
             }
             self.busy.try_set(None);
@@ -973,11 +1083,8 @@ impl Detail {
     }
 
     fn open(self, panel: Panel) {
-        if self.busy.with_untracked(Option::is_some)
-            || self
-                .panel
-                .with_untracked(|open| open.as_ref() == Some(&panel))
-        {
+        // An open form keeps its unsaved input until it is saved or closed.
+        if self.busy.with_untracked(Option::is_some) || self.panel.with_untracked(Option::is_some) {
             return;
         }
         self.clear();
@@ -1157,7 +1264,7 @@ impl Detail {
                                                     class="eu-button"
                                                     data-variant="outline"
                                                     aria-label=format!("{} {title}", t("address.edit"))
-                                                    disabled=move || working.get()
+                                                    disabled=move || working.get() || self.panel.with(Option::is_some)
                                                     on:click=move |_| self.open(Panel::Edit(id.get_value()))
                                                 >
                                                     {t("address.edit")}
@@ -1205,8 +1312,6 @@ impl Detail {
         let working = self.working();
         let deleting = self.doing(Write::Delete);
         let confirm = RwSignal::new(false);
-        let deletable =
-            Memo::new(move |_| self.writable && self.customer.with(|c| c.can_be_deleted));
         let editing = self.editing;
         let open_edit = Callback::new(move |_| {
             self.clear();
@@ -1218,13 +1323,7 @@ impl Detail {
             }
             view! {
                 {move || self.customer.with(|c| self.context.with_value(|ctx| profile(c, &ctx.timezone)))}
-                <Show when=move || deletable.get()>
-                    <div class="actions start divider">
-                        <Button variant=ButtonVariant::Destructive disabled=working loading=deleting on_click=Callback::new(move |_| confirm.set(true))>
-                            {t("customers.delete")}
-                        </Button>
-                    </div>
-                </Show>
+                {delete_action(self.customer, self.permissions.get_value(), working, deleting, confirm)}
             }
             .into_any()
         };
