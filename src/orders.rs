@@ -2632,6 +2632,13 @@ pub fn returnable(
     out
 }
 
+fn return_stale(err: &ClientError) -> bool {
+    matches!(
+        err.code(),
+        "not_found" | "not_approved" | "not_received" | "not_approvable" | "not_cancelable"
+    )
+}
+
 pub fn return_error(err: &ClientError, banner: &str, shown: &[&str]) -> String {
     let known = [
         (
@@ -2765,30 +2772,40 @@ impl Returns {
         let (api, order) = (self.api.get_value(), self.order.get_value());
         spawn_write(async move {
             let result = self.retries.send::<OrderReturn>(&api, call).await;
-            let fresh = reread_order(&api, &order).await;
-            let now = api::list::<OrderReturn>(&api, &returns_path(&order)).await;
-            let shipped = match self.shipped {
-                Some(_) => Some(
-                    api::list::<Fulfillment>(
-                        &api,
-                        &format!("/orders/{}/fulfillments", encode(&order)),
-                    )
-                    .await,
-                ),
-                None => None,
+            let refresh = match &result {
+                Ok(_) => true,
+                Err(err) => return_stale(err),
             };
-            let refunded = match self.refunds {
-                Some(_) => Some(
-                    api::list::<Refund>(&api, &format!("/orders/{}/refunds", encode(&order))).await,
-                ),
-                None => None,
-            };
-            let paid = match self.payments {
-                Some(_) => Some(
-                    api::list::<Payment>(&api, &format!("/orders/{}/payments", encode(&order)))
+            let reloads = if refresh {
+                let fresh = reread_order(&api, &order).await;
+                let now = api::list::<OrderReturn>(&api, &returns_path(&order)).await;
+                let shipped = match self.shipped {
+                    Some(_) => Some(
+                        api::list::<Fulfillment>(
+                            &api,
+                            &format!("/orders/{}/fulfillments", encode(&order)),
+                        )
                         .await,
-                ),
-                None => None,
+                    ),
+                    None => None,
+                };
+                let refunded = match self.refunds {
+                    Some(_) => Some(
+                        api::list::<Refund>(&api, &format!("/orders/{}/refunds", encode(&order)))
+                            .await,
+                    ),
+                    None => None,
+                };
+                let paid = match self.payments {
+                    Some(_) => Some(
+                        api::list::<Payment>(&api, &format!("/orders/{}/payments", encode(&order)))
+                            .await,
+                    ),
+                    None => None,
+                };
+                Some((fresh, now, shipped, refunded, paid))
+            } else {
+                None
             };
             if self.busy.is_disposed() {
                 return;
@@ -2811,13 +2828,16 @@ impl Returns {
                     self.poll_done.set(false);
                 }
                 Err(err) => match form {
-                    Some((errors, error)) => {
+                    Some((errors, error)) if !refresh => {
                         errors.try_set(field_errors(&err));
                         error.try_set(Some(return_error(&err, banner, &["quantity", "amount"])));
                     }
                     _ => self.error.set(Some(return_error(&err, banner, &[]))),
                 },
             }
+            let Some((fresh, now, shipped, refunded, paid)) = reloads else {
+                return;
+            };
             self.list.replace(now);
             if let (Some(list), Some(shipped)) = (self.shipped, shipped) {
                 list.replace(shipped);
@@ -2896,13 +2916,16 @@ impl Returns {
             <Card title=t("returns.title")>
                 <Banner message=self.error/>
                 <Banner message=self.notice tone="success"/>
-                {move || (can_create && self.panel.with(Option::is_none)).then(|| view! {
-                    <div class="actions start">
-                        <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
-                            {t("returns.create")}
-                        </Button>
-                    </div>
-                })}
+                {move || {
+                    let empty = self.list.state.with(|state| matches!(state, Some(Ok(rows)) if rows.is_empty()));
+                    (can_create && !empty && self.panel.with(Option::is_none)).then(|| view! {
+                        <div class="actions start">
+                            <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
+                                {t("returns.create")}
+                            </Button>
+                        </div>
+                    })
+                }}
                 {move || self.panel.get().map(|panel| match panel {
                     ReturnPanel::Create => self.create_form(lines).into_any(),
                     ReturnPanel::Receive(id) => self.receive_form(id, lines).into_any(),
@@ -2913,7 +2936,7 @@ impl Returns {
                         return view! {
                             <EmptyState heading=t("returns.empty") body=t("returns.empty_body")>
                                 {move || (can_create && self.panel.with(Option::is_none)).then(|| view! {
-                                    <Button variant=ButtonVariant::Default disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
+                                    <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.open(ReturnPanel::Create))>
                                         {t("returns.create")}
                                     </Button>
                                 })}
