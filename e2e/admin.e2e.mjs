@@ -2891,6 +2891,13 @@ async function pickup({ store, base, shopper }) {
   await page.click("Save stock location");
   await page.see("Stock location saved.");
   assert.equal((await api("GET", `/admin/stock_locations/${counter.id}`, staff)).postal_code, "78701");
+  await api("PATCH", `/admin/stock_locations/${counter.id}`, staff, { active: false });
+  await page.reload();
+  await until("closed pickup", () => page.eval(() => [...document.querySelectorAll("td")].some((td) => td.innerText === "Not offered")));
+  assert.equal(await page.eval(() => [...document.querySelectorAll("td")].some((td) => td.innerText === "Offered")), false);
+  await api("PATCH", `/admin/stock_locations/${counter.id}`, staff, { active: true });
+  await page.reload();
+  await until("pickup offered again", () => page.eval(() => [...document.querySelectorAll("td")].some((td) => td.innerText === "Offered")));
 
   await page.fill("#search", "nothing");
   await page.click("Search stock locations");

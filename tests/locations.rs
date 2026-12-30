@@ -146,3 +146,23 @@ fn location_lists_page_and_follow_permissions() {
         );
     });
 }
+
+#[test]
+fn closed_locations_do_not_offer_pickup() {
+    run(|_, _| {
+        let mut closed = location(false);
+        closed["pickup_enabled"] = json!(true);
+        closed["active"] = json!(false);
+        let rows = vec![parse(closed)];
+        let href = |p: &str| format!("/admin/s1/{p}");
+        let list = location_rows(rows.clone(), &href).to_html();
+        assert!(
+            list.contains("Not offered") && !list.replace("Not offered", "").contains("Offered")
+        );
+        let details = location_details(&rows[0]).to_html();
+        assert!(
+            details.contains("Not offered")
+                && !details.replace("Not offered", "").contains("Offered")
+        );
+    });
+}

@@ -92,7 +92,7 @@ pub fn kind_label(kind: &str) -> String {
 }
 
 fn pickup_label(location: &Location) -> &'static str {
-    if location.pickup_enabled {
+    if location.offers_pickup() {
         t("locations.offered")
     } else {
         t("locations.not_offered")
