@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::api::{self, Call, Context, Page, encode, optional, page_path};
 use crate::inventory::{SEARCH, focus_later, invalid, list_action, saved};
 use crate::locale::{items, t};
+use crate::loyalty::{Named, customer_credits};
 use crate::orders::{Order, order_rows};
 use crate::products::{load_with, tenant};
 use crate::transfers::take_flag;
@@ -1369,6 +1370,17 @@ impl Detail {
             <Card title=t("customers.profile")>{profile_card}</Card>
             {orders}
             {self.book()}
+            {self.permissions.with_value(|p| p.can("read_store_credits")).then(|| {
+                let customer = self.customer.get_untracked();
+                let store = self.store;
+                customer_credits(
+                    self.api.get_value(),
+                    Named { id: customer.id, email: customer.email, full_name: customer.full_name },
+                    self.permissions.get_value(),
+                    self.context.with_value(|c| c.timezone.clone()),
+                    move |path| store.with_value(|store| store_href(store, path)),
+                )
+            })}
             {self.writable.then(|| view! {
                 <ConfirmDialog
                     open=confirm

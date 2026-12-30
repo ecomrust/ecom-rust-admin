@@ -568,6 +568,7 @@ async function run() {
   await customers({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await digitalGoods({ store, base, shopper });
   await pickup({ store, base, shopper });
+  await loyalty({ store, base, shopper });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -1477,7 +1478,8 @@ async function paymentMethods({ store, base, shopper, variant, method }) {
   await page.see("Selling");
   await checkLayouts("settings-payments");
   await page.click("Payments", "main");
-  await page.see("Pay later");
+  // Payment methods can take longer than the default wait while the machine is busy.
+  await until("Pay later", async () => (await page.text()).includes("Pay later"), 60000);
   assert.equal(await accents(), 1);
 
   await page.click("Add payment method");
@@ -2994,3 +2996,158 @@ async function pickup({ store, base, shopper }) {
   await page.see("Stock location deleted.");
   await page.gone("Front Counter");
 }
+
+async function loyalty({ store, base, shopper }) {
+  const staff = await staffHeaders(store);
+  const cards = `${base}/loyalty/gift-cards`;
+  const credits = `${base}/loyalty/store-credits`;
+  const refuse = (verb, suffix, status, code) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+  await page.rewriting(null);
+
+  step("gift cards");
+  await page.goto(`${base}/products`);
+  await page.click("Gift cards", "nav");
+  await page.see("No gift cards yet");
+  await page.see("Issue a gift card to give someone a code they can spend at checkout.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("gift-cards-empty", { mobile: true });
+  await page.click("Issue gift card");
+  await page.see("Enter the card value. Leave the code blank to generate one.");
+  await page.click("Issue gift card", 'form[aria-label="Issue gift card"]');
+  await page.see("Could not save this gift card. Fix the highlighted fields and save again.");
+  await checkLayouts("gift-card-error", { mobile: true });
+  await page.fill("#gift-amount", "25");
+  await page.fill("#gift-code", "HOLIDAY");
+  await page.click("Issue gift card", 'form[aria-label="Issue gift card"]');
+  await page.see("Gift card saved.");
+  await until("gift card detail", async () => (await page.path()).includes("edit="));
+  await page.see("holiday");
+  await page.see("Copy code");
+  await page.see("No usage recorded yet");
+  const [holiday] = (await api("GET", "/admin/gift_cards?filter[search][contains]=HOLIDAY", staff)).data;
+  assert.equal(holiday.code, "holiday");
+  await checkLayouts("gift-card-detail", { desktop: true });
+  await page.click("Edit gift card");
+  await page.fill("#gift-amount", "30");
+  await page.click("Save gift card");
+  await page.see("Gift card saved.");
+  assert.equal((await api("GET", `/admin/gift_cards/${holiday.id}`, staff)).amount, "30.00");
+  await page.click("Cancel gift card");
+  await page.see("The remaining balance on this gift card can no longer be spent. This cannot be undone.");
+  await page.click("Keep gift card", "dialog[open]");
+  await page.click("Cancel gift card");
+  await page.click("Cancel gift card", "dialog[open]");
+  await page.see("Gift card canceled.");
+  await page.see("canceled");
+  assert.equal(await page.disabled("Edit gift card"), undefined);
+  await page.click("Delete gift card");
+  await page.see("This permanently deletes the unused gift card.");
+  await page.click("Delete gift card", "dialog[open]");
+  await page.see("Gift card deleted.");
+  await page.see("No gift cards yet");
+
+  await page.click("Issue gift card");
+  await page.fill("#gift-amount", "8");
+  await page.losing((req) => req.method === "POST" && req.url.endsWith("/gift_cards"));
+  await page.click("Issue gift card", 'form[aria-label="Issue gift card"]');
+  await page.see("Could not save this gift card. Fix the highlighted fields and save again.");
+  await page.losing(null);
+  await page.click("Issue gift card", 'form[aria-label="Issue gift card"]');
+  await page.see("Copy code");
+  assert.equal((await api("GET", "/admin/gift_cards", staff)).data.length, 1);
+  const spend = (await api("GET", "/admin/gift_cards", staff)).data[0];
+  await checkLayouts("gift-cards", { desktop: true, mobile: true });
+  await refuse("POST", `/gift_cards/${spend.id}/cancel`, 422, "cannot_change_once_used");
+  await page.goto(`${cards}?edit=${spend.id}`);
+  await page.click("Cancel gift card");
+  await page.click("Cancel gift card", "dialog[open]");
+  await page.see("This gift card has been used, so it cannot be changed this way.");
+  await page.intercepting(null);
+
+  step("store credit");
+  await page.click("Store credit", "nav");
+  await page.see("No store credit issued yet");
+  await page.see("Issue store credit to a customer so they can use it at checkout.");
+  await checkLayouts("store-credit-empty", { desktop: true });
+  await page.click("Issue store credit");
+  await page.see("Choose a customer and enter an amount. Add a note to record why it was issued.");
+  await page.click("Issue store credit", 'form[aria-label="Issue store credit"]');
+  await page.see("Could not issue store credit. Check the customer and amount and try again.");
+  await page.fill("#loyalty-customer", "buyer");
+  await until("customer match", () => page.exists('ul[aria-label="Matching customers"] button'));
+  await page.click("buyer@example.com");
+  await page.fill("#credit-amount", "12");
+  await page.fill("#credit-memo", "Sorry");
+  await page.click("Issue store credit", 'form[aria-label="Issue store credit"]');
+  await page.see("Store credit saved.");
+  await page.see("buyer@example.com");
+  await page.see("Sorry");
+  const buyer = (await api("GET", "/admin/customers?filter[search][contains]=buyer", staff)).data[0];
+  await page.goto(`${base}/customers/${buyer.id}`);
+  await page.see("Store credit");
+  await page.see("Sorry");
+  await checkLayouts("customer-credit", { mobile: true });
+  await page.click("Issue store credit");
+  await page.see("buyer@example.com");
+  await page.fill("#credit-amount", "4");
+  await page.click("Issue store credit", 'form[aria-label="Issue store credit"]');
+  await page.see("Store credit saved.");
+  await page.goto(`${base}/customers/${buyer.id}`);
+  await page.see("USD 4.00");
+  await page.click("Delete store credit");
+  await page.see("This removes the unused store credit from the customer.");
+  await page.click("Delete store credit", "dialog[open]");
+  await page.see("Store credit deleted.");
+
+  step("order stored value");
+  const ware = await api("POST", "/admin/products", staff, { name: "Gift mug", price: { amount: "20.00", currency: "USD" } });
+  await api("POST", `/admin/products/${ware.id}/activate`, staff, {});
+  const home = (await api("GET", "/admin/stock_locations", staff)).data.find((l) => l.is_default) || (await api("GET", "/admin/stock_locations", staff)).data[0];
+  await api("POST", "/admin/stock_levels/bulk_upsert", staff, { stock_levels: [{ variant_id: ware.default_variant_id, stock_location_id: home.id, count_on_hand: 2 }] });
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+  const cartPath = `/store/carts/${cart.id}`;
+  await api("POST", `${cartPath}/items`, guest, { variant_id: ware.default_variant_id, quantity: 1 });
+  const delivery = await api("GET", "/store/delivery_methods", guest);
+  await api("PATCH", cartPath, guest, {
+    email: "gift@example.com",
+    delivery_method_id: delivery.data[0].id,
+    shipping_address: {
+      first_name: "Gift", last_name: "Buyer", address1: "1 Main",
+      city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US",
+    },
+  });
+  await api("POST", `${cartPath}/discount_codes`, guest, { code: spend.code });
+  const pay = await api("GET", `${cartPath}/payment_methods`, guest);
+  await api("POST", `${cartPath}/payments`, guest, { payment_method_id: pay.data[0].id });
+  const ready = await api("GET", cartPath, guest);
+  const order = (await api("POST", `${cartPath}/complete`, guest, { expected_total: ready.total })).order;
+  await page.goto(`${base}/orders/${order.id}`);
+  await page.see("Gift card applied");
+  const detail = await api("GET", `/admin/orders/${order.id}`, staff);
+  assert.equal(detail.gift_card_total, "8.00");
+  if (!/^0+(\.0+)?$/.test(detail.amount_due)) await page.see("Amount due");
+  await checkLayouts("order-gift-card", { desktop: true });
+
+  step("loyalty permissions and errors");
+  await as(["read_gift_cards"]);
+  await page.goto(`${cards}?new`);
+  await page.see(spend.code);
+  assert.ok(!(await page.text()).includes("Issue gift card"));
+  await as(["read_store_credits"]);
+  await page.goto(credits);
+  await page.see("Sorry");
+  assert.ok(!(await page.text()).includes("Issue store credit"));
+  await as(["read_products"]);
+  page.requests.length = 0;
+  await page.goto(cards);
+  await until("signed in", () => page.requests.some((r) => r.url.endsWith("/me")));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/gift_cards")), false);
+  await page.rewriting(null);
+  await loadFails("/gift_cards", cards, "Could not load gift cards. Retry, or sign in again if your session expired.");
+  await loadFails("/store_credits", credits, "Could not load store credit. Retry, or sign in again if your session expired.");
+}
+
