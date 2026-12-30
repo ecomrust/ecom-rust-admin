@@ -3237,6 +3237,35 @@ async function csvImportExport({ store, base }) {
   await page.click("Export CSV");
   await until("product export ready", async () => (await page.text()).includes("Download CSV"), 30000);
   await page.click("Download CSV");
+
+  const held = await api("POST", "/admin/exports", staff, { kind: "products", filters: [] });
+  let holdPending = true;
+  await page.rewriting((req, body) => {
+    if (!holdPending || req.method !== "GET") return null;
+    if (!new URL(req.url).pathname.endsWith(`/exports/${held.id}`)) return null;
+    return { ...body, status: "pending" };
+  });
+  await page.goto(`${imports}?export=${encodeURIComponent(held.id)}`);
+  await page.see("Preparing export");
+  await checkLayouts("csv-export-held", { desktop: true, mobile: true });
+  page.requests.length = 0;
+  const watchUntil = Date.now() + 20000;
+  await until("held export still preparing", async () => Date.now() >= watchUntil, 25000);
+  const heldText = await page.text();
+  assert.equal(
+    heldText.includes("This export is still running. Come back to Imports and exports to download it."),
+    false,
+  );
+  assert.equal(heldText.includes("Preparing export"), true);
+  const polls = page.requests.filter(
+    (request) => request.method === "GET" && new URL(request.url).pathname.endsWith(`/exports/${held.id}`),
+  ).length;
+  assert.ok(polls >= 7 && polls <= 14, `held export sent ${polls} polls in 20 seconds`);
+  holdPending = false;
+  await until("held export ready", async () => (await page.text()).includes("Download CSV"), 10000);
+  await checkLayouts("csv-export-held-ready", { desktop: true });
+  await page.rewriting(null);
+
   await page.goto(imports);
   await page.see("Imports and exports");
   await page.see("IMP1");

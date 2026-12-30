@@ -880,6 +880,7 @@ fn import_detail(
     let error = RwSignal::new(None::<String>);
     let chosen = RwSignal::new(Vec::<(String, RwSignal<String>)>::new());
     let tick = RwSignal::new(0u32);
+    let polling = StoredValue::new(false);
     let owners = Rows::here();
 
     Effect::new(move |_| {
@@ -906,18 +907,28 @@ fn import_detail(
                     .collect(),
             );
         }
-        if import.running() {
+        if import.running() && !polling.get_value() {
+            polling.set_value(true);
             let api = api_store.get_value();
             let id = id.get_value();
             spawn_write(async move {
-                pause(POLL_MS).await;
-                if let Ok(next) = api
-                    .get::<Import>(&format!("{IMPORTS}/{}", encode(&id)))
-                    .await
-                {
-                    detail.replace(Ok(next));
+                loop {
+                    pause(POLL_MS).await;
+                    match api
+                        .get::<Import>(&format!("{IMPORTS}/{}", encode(&id)))
+                        .await
+                    {
+                        Ok(next) => {
+                            let running = next.running();
+                            detail.replace(Ok(next));
+                            if !running {
+                                break;
+                            }
+                        }
+                        Err(_) => {}
+                    }
                 }
-                tick.try_update(|n| *n += 1);
+                polling.try_set_value(false);
             });
         }
         if import.finished() {
@@ -1331,30 +1342,36 @@ fn export_detail(
     });
     let long = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let polls = RwSignal::new(0u32);
-    let tick = RwSignal::new(0u32);
+    let polling = StoredValue::new(false);
     Effect::new(move |_| {
-        tick.get();
         let Some(Ok(export)) = detail.state.get() else {
             return;
         };
-        if export.running() && !long.get() {
-            if polls.get() >= EXPORT_POLLS {
-                long.set(true);
-                return;
-            }
+        if export.running() && !long.get_untracked() && !polling.get_value() {
+            polling.set_value(true);
             let api = api_store.get_value();
             let id = id.get_value();
             spawn_write(async move {
-                pause(POLL_MS).await;
-                polls.try_update(|n| *n += 1);
-                if let Ok(next) = api
-                    .get::<Export>(&format!("{EXPORTS}/{}", encode(&id)))
-                    .await
-                {
-                    detail.replace(Ok(next));
+                let mut polls = 0u32;
+                loop {
+                    if polls >= EXPORT_POLLS {
+                        long.try_set(true);
+                        break;
+                    }
+                    pause(POLL_MS).await;
+                    polls += 1;
+                    if let Ok(next) = api
+                        .get::<Export>(&format!("{EXPORTS}/{}", encode(&id)))
+                        .await
+                    {
+                        let running = next.running();
+                        detail.replace(Ok(next));
+                        if !running {
+                            break;
+                        }
+                    }
                 }
-                tick.try_update(|n| *n += 1);
+                polling.try_set_value(false);
             });
         }
     });
