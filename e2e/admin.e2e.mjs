@@ -565,6 +565,7 @@ async function run() {
   await paymentMethods({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
   await webhooks({ store, base });
+  await customers({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -2329,4 +2330,331 @@ async function webhookFlows({ store, base, hook }) {
   assert.deepEqual(await endpoints(), []);
   await page.click("Back to settings");
   await until("settings", async () => (await page.path()).endsWith("/settings"));
+}
+
+async function customers({ store, base, shopper, variant, method }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/customers`;
+  const invalid = (selector) => until(`${selector} error`, () => page.exists(`${selector}[aria-invalid="true"]`));
+  const focused = (id) => until(`focus on ${id}`, () => page.eval((id) => document.activeElement?.id === id, id));
+  const create = () => page.click("Create customer", 'form[aria-label="Create customer"]');
+  const confirm = async (label, message) => {
+    await page.click(label);
+    await page.see(message);
+    await page.click(label, "dialog[open]");
+  };
+  const refuse = (verb, suffix, status, code) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+  const search = async (term) => {
+    await page.fill("#search", term);
+    await page.click("Search customers");
+  };
+  const fillAddress = async (values) => {
+    for (const [key, value] of Object.entries(values)) await page.fill(`#address-${key}`, value);
+  };
+  const book = 'section[aria-label="Addresses"]';
+  const orders = 'section[aria-label="Orders"]';
+  const entry = (title) => `${book} li[aria-label="${title}"]`;
+  const saveError = "Could not save this customer. Fix the highlighted fields and save again.";
+  const addressError = "Could not save this address. Fix the highlighted fields and save again.";
+  const removeCustomer = "This deletes the customer's account, addresses, and store credit.";
+  const removeAddress = "This removes the saved address from the address book. Past orders keep their copy.";
+  const home = { label: "Home", first_name: "Mina", last_name: "Park", address1: "5 Elm", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "us" };
+
+  step("customer list and create");
+  await page.goto(`${base}/products`);
+  await page.click("Customers", "nav");
+  await page.see("No customers yet");
+  await page.see("Create a customer here, or wait for shoppers to register on the storefront.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("customers-empty", { mobile: true });
+  await page.click("Create customer");
+  await page.see("Enter the customer's email. Name and phone are optional.");
+  await focused("customer-email");
+  assert.equal(await accents(), 1);
+  await create();
+  await page.see(saveError);
+  await invalid("#customer-email");
+  await page.fill("#customer-email", "mina");
+  await create();
+  await page.see("Enter a valid email address.");
+  await checkLayouts("customer-form-error", { mobile: true });
+  await page.fill("#customer-email", "Mina@Example.com");
+  let open;
+  const gate = new Promise((done) => (open = done));
+  await page.rewriting(async (req) => {
+    if (req.method === "POST" && req.url.endsWith("/customers")) await gate;
+    return null;
+  });
+  await create();
+  await page.see("Creating customer");
+  await page.see("Loading customer details");
+  open();
+  await page.see("Customer saved.");
+  await page.rewriting(null);
+  await until("customer route", async () => /customers\/[0-9a-f-]{36}$/.test(await page.path()));
+  const [mina] = (await api("GET", "/admin/customers", staff)).data;
+  assert.equal(mina.email, "mina@example.com");
+  const detail = `${url}/${mina.id}`;
+  const path = `/admin/customers/${mina.id}`;
+  const saved = async () => (await api("GET", `${path}/addresses`, staff)).data;
+
+  step("customer detail and profile");
+  await page.see("This customer has no profile details");
+  await page.see("Edit the customer to add a name or phone.");
+  await page.see("Orders placed by this customer will appear here.");
+  await page.see("No saved addresses");
+  await page.see("Add an address to keep it on this customer's account.");
+  assert.equal(await accents(), 1);
+  assert.equal(await page.disabled("Delete customer"), false);
+  await checkLayouts("customer-empty", { desktop: true, mobile: true });
+  await page.click("Copy email");
+  await page.see("Copied");
+
+  const release = await hold(`/customers/${mina.id}`);
+  await page.click("Edit customer");
+  await release.held();
+  await page.see("Loading customer details");
+  await release();
+  await focused("customer-email");
+  assert.equal(await accents(), 1);
+  await page.fill("#customer-email", "other@example.com");
+  await page.see("Changing the email signs this customer out of the storefront.");
+  await page.click("Close form");
+  await focused("customer-header");
+  await refuse("GET", `/customers/${mina.id}`, 500, "internal_error");
+  await page.click("Edit customer");
+  await page.see("Could not load this customer. Retry, or return to customers.");
+  await checkLayouts("customer-editor-error");
+  await page.intercepting(null);
+  await page.click("Retry load");
+  await until("editor reset", async () => (await page.value("#customer-email")) === "mina@example.com");
+  await page.fill("#customer-first_name", "Mina");
+  await page.fill("#customer-last_name", "Park");
+  await page.fill("#customer-phone", "555-0142");
+  await checkLayouts("customer-edit", { mobile: true });
+  await refuse("PATCH", `/customers/${mina.id}`, 500, "internal_error");
+  await page.click("Save customer");
+  await page.see(saveError);
+  await page.intercepting(null);
+  await page.click("Save customer");
+  await page.see("Customer saved.");
+  await page.see("Mina Park");
+  await page.gone("This customer has no profile details");
+  assert.equal((await api("GET", path, staff)).phone, "555-0142");
+
+  step("customer addresses");
+  await page.click("Add address", book);
+  await page.see("Enter the recipient and street address.");
+  await page.see("The first saved address becomes the default.");
+  await focused("address-label");
+  assert.equal(await accents(), 1);
+  await page.click("Save address");
+  await page.see(addressError);
+  await invalid("#address-address1");
+  await invalid("#address-country_code");
+  await checkLayouts("address-form-error");
+  await fillAddress(home);
+  await page.click("Save address");
+  await page.see("Address saved.");
+  await focused("customer-addresses");
+  assert.ok(await page.eval((s) => document.querySelector(s).innerText.includes("Default"), entry("Home")));
+  const [first] = await saved();
+  assert.deepEqual([first.country_code, first.is_default_billing, first.is_default_shipping], ["US", true, true]);
+
+  await page.click("Add address", book);
+  await fillAddress({ ...home, label: "home", address1: "9 Oak" });
+  await page.click("Save address");
+  await page.see("Another address already uses this label. Choose another label.");
+  await invalid("#address-label");
+  await page.fill("#address-label", "Office");
+  await page.click("Default address");
+  await checkLayouts("address-form");
+  await page.click("Save address");
+  await page.see("Address saved.");
+  const office = (await saved()).find((a) => a.label === "Office");
+  assert.deepEqual([office.is_default_billing, office.is_default_shipping], [true, true]);
+  assert.ok(!(await page.eval((s) => document.querySelector(s).innerText.includes("Default"), entry("Home"))));
+
+  await page.click("Add address", book);
+  await fillAddress({ ...home, label: "Office", address1: "9 Oak" });
+  await page.click("Save address");
+  await page.see("Address saved.");
+  const kept = await saved();
+  assert.equal(kept.length, 2);
+  assert.equal(kept.find((a) => a.id === office.id).is_default_shipping, true);
+
+  await page.click("Edit address Home");
+  await until("address editor", async () => (await page.value("#address-city")) === "Austin");
+  assert.equal(await page.eval(() => document.querySelector('button[aria-label="Edit address Office"]').disabled), true);
+  await page.fill("#address-city", "Dallas");
+  await page.fill("#address-address2", "Unit 2");
+  await page.click("Save address");
+  await page.see("Dallas, TX, 78701");
+  await page.see("Unit 2");
+  await checkLayouts("customer-detail", { desktop: true, mobile: true });
+
+  await page.click("Delete address Office");
+  await page.see(removeAddress);
+  await page.click("Keep address", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  assert.equal((await saved()).length, 2);
+  await refuse("DELETE", `/addresses/${office.id}`, 500, "internal_error");
+  await page.click("Delete address Office");
+  await page.click("Delete address", "dialog[open]");
+  await page.see("Could not delete this address.");
+  await page.intercepting(null);
+  await page.click("Delete address Office");
+  await page.click("Delete address", "dialog[open]");
+  await page.see("Address deleted.");
+  await page.gone("9 Oak");
+  assert.equal((await saved())[0].is_default_shipping, true);
+
+  const spare = await api("POST", `${path}/addresses`, staff, { ...home, label: "Spare" });
+  await page.reload();
+  await page.click("Edit address Spare");
+  await until("spare editor", async () => (await page.value("#address-label")) === "Spare");
+  await api("DELETE", `${path}/addresses/${spare.id}`, staff);
+  await page.fill("#address-city", "Houston");
+  await page.click("Save address");
+  await page.see("This address no longer exists.");
+  assert.equal(await page.exists(entry("Spare")), false);
+
+  step("customer orders");
+  const member = await api("POST", "/store/auth/register", shopper, { email: "buyer@example.com", password, first_name: "Bo", last_name: "Buyer" });
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const buyer = { ...shopper, "x-ecom-cart-token": cart.token, authorization: `Bearer ${member.access_token}` };
+  const cartPath = `/store/carts/${cart.id}`;
+  await api("POST", `${cartPath}/associate`, buyer, {});
+  await api("POST", `${cartPath}/items`, buyer, { variant_id: variant, quantity: 1 });
+  await api("PATCH", cartPath, buyer, {
+    email: "buyer@example.com",
+    delivery_method_id: method,
+    shipping_address: { first_name: "Bo", last_name: "Buyer", address1: "7 Pine", city: "Austin", state_code: "TX", postal_code: "78701", country_code: "US" },
+  });
+  const pay = await api("GET", `${cartPath}/payment_methods`, buyer);
+  await api("POST", `${cartPath}/payments`, buyer, { payment_method_id: pay.data[0].id });
+  const ready = await api("GET", cartPath, buyer);
+  const order = (await api("POST", `${cartPath}/complete`, buyer, { expected_total: ready.total })).order;
+  const buyerUrl = `${url}/${member.customer_id}`;
+  await until("customer metrics", async () => (await api("GET", `/admin/customers/${member.customer_id}`, staff)).orders_count === 1);
+  await page.goto(buyerUrl);
+  await page.see(order.number);
+  await page.see("Last order");
+  assert.equal(await page.eval((s) => document.querySelectorAll(`${s} tbody tr`).length, orders), 1);
+  assert.equal(await page.disabled("Delete customer"), undefined);
+  await checkLayouts("customer-orders", { desktop: true, mobile: true });
+  await page.click(order.number, orders);
+  await until("order detail", async () => (await page.path()).endsWith(`/orders/${order.id}`));
+  await page.see("Pay later");
+
+  // An order placed after the page loaded still blocks the delete.
+  await page.rewriting((req, body) => (req.method === "GET" && req.url.endsWith(`/customers/${member.customer_id}`) ? { ...body, can_be_deleted: true } : null));
+  await page.goto(buyerUrl);
+  await page.see("Delete customer");
+  await page.rewriting(null);
+  await confirm("Delete customer", removeCustomer);
+  await page.see("This customer has orders, so the account cannot be deleted.");
+  assert.equal(await page.disabled("Delete customer"), undefined);
+  await checkLayouts("customer-delete-refused");
+
+  step("customer search and paging");
+  await page.goto(url);
+  await page.see("buyer@example.com");
+  await page.see("2 items");
+  await checkLayouts("customers", { desktop: true, mobile: true });
+  await search("park");
+  await page.gone("buyer@example.com");
+  await page.see("mina@example.com");
+  await search("nobody");
+  await page.see("No matches for this search");
+  assert.equal(await accents(), 1);
+  await checkLayouts("customers-no-match");
+  await search("x".repeat(257));
+  await page.see("Enter a search of at most 256 characters.");
+  await search("");
+  await page.see("buyer@example.com");
+  await page.click("Create customer", "header");
+  await page.fill("#customer-email", "mina@example.com");
+  await create();
+  await page.see("Another customer already uses this email.");
+  await invalid("#customer-email");
+  await page.click("Close form");
+  await until("form closed", async () => (await page.path()).endsWith("/customers"));
+  for (let i = 0; i < 24; i++) await api("POST", "/admin/customers", staff, { email: `paging${i}@example.com` });
+  await page.reload();
+  await page.see("25 items");
+  await page.click("Next page");
+  await page.see("1 item");
+  await page.see("mina@example.com");
+  await page.click("First page");
+  await page.see("25 items");
+  await page.click("Next page");
+  await page.see("1 item");
+  await search("paging");
+  await page.see("24 items");
+
+  step("customer permissions and errors");
+  page.requests.length = 0;
+  await as(["read_customers"]);
+  await page.goto(`${url}?new`);
+  await page.see("paging23@example.com");
+  assert.ok(!(await page.text()).includes("Create customer"));
+  await page.goto(detail);
+  await page.see("5 Elm");
+  const readOnly = await page.text();
+  for (const label of ["Edit customer", "Delete customer", "Add address", "Edit address", "Delete address"]) {
+    assert.ok(!readOnly.includes(label), label);
+  }
+  assert.equal(await page.exists(orders), false);
+  assert.equal(page.requests.some((r) => new URL(r.url).pathname.endsWith("/orders")), false);
+  await checkLayouts("customer-read-only");
+  await as(["read_products"]);
+  page.requests.length = 0;
+  await page.goto(detail);
+  await until("signed in", () => page.requests.some((r) => r.url.endsWith("/me")));
+  await page.settled();
+  assert.equal(page.requests.some((r) => r.url.includes("/customers")), false);
+  await page.rewriting((req, body) => {
+    const at = new URL(req.url).pathname;
+    const long = "x".repeat(200);
+    const stretch = (c) => ({ ...c, email: `${long}@example.com`, full_name: long, phone: long });
+    if (at.endsWith("/customers")) return { ...body, data: body.data.map(stretch) };
+    if (at.endsWith(`/customers/${mina.id}`)) return stretch(body);
+    if (at.endsWith(`/customers/${mina.id}/addresses`)) return { ...body, data: body.data.map((a) => ({ ...a, label: long, address1: long, city: long })) };
+    return null;
+  });
+  await page.goto(url);
+  await page.see("x".repeat(200));
+  await checkLayouts("customers-long");
+  await page.goto(detail);
+  await page.see("x".repeat(200));
+  await until("long address", () => page.exists(`${book} li`));
+  await checkLayouts("customer-long");
+  await page.rewriting(null);
+  await loadFails("/customers", url, "Could not load customers. Retry, or sign in again if your session expired.");
+  await loadFails(`/customers/${mina.id}`, detail, "Could not load this customer. Retry, or return to customers.");
+  await loadFails("/orders", buyerUrl, "Could not load this customer's orders. Retry to view them.");
+  await loadFails(`/customers/${mina.id}/addresses`, detail, "Could not load addresses. Retry to view them.");
+  await page.goto(`${url}/00000000-0000-7000-8000-000000000000`);
+  await page.see("This page does not exist.");
+
+  step("delete customer");
+  await page.goto(detail);
+  await page.click("Delete customer");
+  await page.see(removeCustomer);
+  await page.click("Keep customer", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await refuse("DELETE", `/customers/${mina.id}`, 500, "internal_error");
+  await confirm("Delete customer", removeCustomer);
+  await page.see("Could not delete this customer.");
+  await page.intercepting(null);
+  await page.losing((req) => req.method === "DELETE" && req.url.endsWith(`/customers/${mina.id}`));
+  await confirm("Delete customer", removeCustomer);
+  await page.see("Customer deleted.");
+  await page.losing(null);
+  await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
+  await page.see("25 items");
+  await page.gone("mina@example.com");
 }
