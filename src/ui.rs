@@ -682,6 +682,10 @@ pub struct Adjustments {
     pub included_tax_total: String,
     pub additional_tax_total: String,
     pub amount_due: String,
+    #[serde(default)]
+    pub gift_card_total: String,
+    #[serde(default)]
+    pub store_credit_total: String,
     pub discounts: Vec<Adjustment>,
     pub fees: Vec<Adjustment>,
     pub tax_lines: Vec<TaxLine>,
@@ -702,6 +706,8 @@ pub struct Totals {
     pub rows: Vec<TotalRow>,
     pub total: String,
     pub included_tax: Option<String>,
+    pub gift_card: Option<String>,
+    pub store_credit: Option<String>,
     pub amount_due: Option<String>,
     pub plain: bool,
 }
@@ -761,6 +767,8 @@ impl Totals {
             rows,
             total: total.into(),
             included_tax: some(&a.included_tax_total),
+            gift_card: some(&a.gift_card_total),
+            store_credit: some(&a.store_credit_total),
             amount_due: some(&a.amount_due),
         }
     }
@@ -795,6 +803,8 @@ impl Totals {
         let included = self
             .included_tax
             .map(|a| t("order.included_tax").replace("{amount}", &money(&a)));
+        let gift = self.gift_card.map(|a| money(&a));
+        let credit = self.store_credit.map(|a| money(&a));
         let due = self.amount_due.map(|a| money(&a));
         view! {
             <dl class="totals">
@@ -802,7 +812,13 @@ impl Totals {
                 {line(t("order.total").into(), money(&self.total), Some("sum"))}
             </dl>
             {included.map(|note| view! { <p class="eu-label">{note}</p> })}
-            {due.map(|due| view! { <dl class="totals">{line(t("order.amount_due").into(), due, None)}</dl> })}
+            {(gift.is_some() || credit.is_some() || due.is_some()).then(|| view! {
+                <dl class="totals">
+                    {gift.map(|gift| line(t("order.gift_card_applied").into(), gift, None))}
+                    {credit.map(|credit| line(t("order.store_credit_applied").into(), credit, None))}
+                    {due.map(|due| line(t("order.amount_due").into(), due, None))}
+                </dl>
+            })}
             {self.plain.then(|| view! { <p class="eu-label">{t("order.totals_empty")}</p> })}
         }
     }

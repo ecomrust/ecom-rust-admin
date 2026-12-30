@@ -5,6 +5,7 @@ pub mod customers;
 pub mod editor;
 pub mod inventory;
 pub mod locale;
+pub mod loyalty;
 pub mod orders;
 pub mod product_form;
 pub mod products;
@@ -36,6 +37,8 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Transfer, transfers::transfer_page)
         .page(Route::Customers, customers::customers_page)
         .page(Route::Customer, customers::customer_page)
+        .page(Route::GiftCards, loyalty::gift_cards_page)
+        .page(Route::StoreCredits, loyalty::store_credits_page)
         .page(Route::Promotions, promotions::promotions_page)
         .page(Route::Promotion, promotions::promotion_page)
         .page(Route::Settings, settings_delivery::settings_page)

@@ -178,8 +178,9 @@ fn customer_edits_send_only_changes() {
     run(|fake, api| {
         let stored = parse(customer());
         let form = CustomerForm::new(Some(&stored));
+        fake.reply("GET /customers/c1", 200, customer());
         assert_eq!(block_on(form.submit(&api)), Some(stored));
-        assert!(fake.keys().is_empty());
+        assert_eq!(fake.keys(), ["GET /customers/c1"]);
 
         form.inputs.get("phone").set(String::new());
         form.inputs.get("email").set("grace@example.com".into());
@@ -323,8 +324,13 @@ fn a_retried_save_keeps_other_peoples_edits() {
         // A write that landed moves its own field on, so undoing it is sent.
         now["phone"] = json!("555-0199");
         fake.drop_next("PATCH /customers/c1");
-        fake.reply("GET /customers/c1", 200, now);
+        fake.reply("GET /customers/c1", 200, now.clone());
         assert!(block_on(form.save(&api)).is_err());
+        // Nothing left to send: show the customer the kernel holds, including later edits.
+        now["last_name"] = json!("Byron");
+        now["full_name"] = json!("Newer Byron");
+        fake.reply("GET /customers/c1", 200, now.clone());
+        assert_eq!(block_on(form.save(&api)).unwrap(), parse(now.clone()));
         form.inputs.get("phone").set("555-0100".into());
         assert_eq!(
             form.call().unwrap().body.unwrap(),

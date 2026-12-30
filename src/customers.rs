@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::api::{self, Call, Context, Page, encode, optional, page_path};
 use crate::inventory::{SEARCH, focus_later, invalid, list_action, saved};
 use crate::locale::{items, t};
+use crate::loyalty::{Named, customer_credits};
 use crate::orders::{Order, order_rows};
 use crate::products::{load_with, tenant};
 use crate::transfers::take_flag;
@@ -274,7 +275,8 @@ impl CustomerForm {
     pub async fn save(self, api: &StoreClient) -> Result<Customer, Option<Customer>> {
         let call = self.call().ok_or(None)?;
         if call.body == Some(json!({})) {
-            return self.editing.get_value().ok_or(None);
+            // A retry with nothing left to send must show the customer as the kernel holds it now.
+            return api.get::<Customer>(&call.path).await.map_err(|_| None);
         }
         let err = match call.send::<Customer>(api).await {
             Ok(next) => return Ok(next),
@@ -1368,6 +1370,17 @@ impl Detail {
             <Card title=t("customers.profile")>{profile_card}</Card>
             {orders}
             {self.book()}
+            {self.permissions.with_value(|p| p.can("read_store_credits")).then(|| {
+                let customer = self.customer.get_untracked();
+                let store = self.store;
+                customer_credits(
+                    self.api.get_value(),
+                    Named { id: customer.id, email: customer.email, full_name: customer.full_name },
+                    self.permissions.get_value(),
+                    self.context.with_value(|c| c.timezone.clone()),
+                    move |path| store.with_value(|store| store_href(store, path)),
+                )
+            })}
             {self.writable.then(|| view! {
                 <ConfirmDialog
                     open=confirm

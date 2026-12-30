@@ -857,6 +857,17 @@ fn typed_totals_add_up_to_the_total() {
     let html = Owner::new().with(|| totals.view().to_html());
     assert!(html.contains("−USD 10.00"));
     assert!(html.contains("Amount due") && html.contains("USD 1.50"));
+    assert!(!html.contains("Gift card applied") && !html.contains("Store credit applied"));
+
+    value["gift_card_total"] = json!("8.00");
+    value["store_credit_total"] = json!("2.00");
+    let html = Owner::new().with(|| parse(value.clone()).totals().view().to_html());
+    assert!(html.contains("Gift card applied") && html.contains("USD 8.00"));
+    assert!(html.contains("Store credit applied") && html.contains("USD 2.00"));
+    let gift_at = html.find("Gift card applied").unwrap();
+    let credit_at = html.find("Store credit applied").unwrap();
+    let due_at = html.find("Amount due").unwrap();
+    assert!(gift_at < credit_at && credit_at < due_at);
     assert!(!html.contains(t("order.totals_empty")));
 
     value["tax_lines"] =
