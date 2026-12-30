@@ -5,8 +5,8 @@ use ecom_dashboard_core::StoreClient;
 use ecom_rust_admin::api::Retries;
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::settings_imports::{
-    CSV_MAX_BYTES, Import, complete_mapping, export_call, file_refusal, mapping_body,
-    mapping_ready, rows_path, start_export, start_import,
+    CSV_MAX_BYTES, Import, complete_mapping, export_call, file_refusal, held_upload_key,
+    mapping_body, mapping_ready, rows_path, start_export, start_import,
 };
 use futures_executor::block_on;
 use leptos::prelude::*;
@@ -107,6 +107,7 @@ fn product_csv_uploads_then_opens_mapping() {
             "text/csv",
             b"slug,price\n",
             None,
+            "upload-key",
         ))
         .unwrap();
         assert_eq!(file, "f1");
@@ -128,6 +129,7 @@ fn product_csv_uploads_then_opens_mapping() {
                 "",
                 b"",
                 Some("f1".into()),
+                "upload-key",
             ))
             .is_err()
         );
@@ -139,6 +141,7 @@ fn product_csv_uploads_then_opens_mapping() {
             "",
             b"",
             Some("f1".into()),
+            "upload-key",
         ))
         .unwrap();
         assert_eq!(again.0.id, "i1");
@@ -170,6 +173,7 @@ fn product_csv_uploads_then_opens_mapping() {
             "text/csv",
             b"slug,price\n",
             Some("f1".into()),
+            "next-key",
         ))
         .unwrap();
         assert_eq!(replaced.1, "f2");
@@ -186,7 +190,78 @@ fn product_csv_uploads_then_opens_mapping() {
             fake.bodies("POST /imports").last().unwrap(),
             &json!({ "kind": "products", "file_id": "f2" })
         );
+
+        fake.drop_next("POST /imports/upload");
+        fake.reply(
+            "POST /imports/upload",
+            201,
+            json!({ "id": "f3", "file_id": "f3", "filename": "retry.csv",
+                "content_type": "text/csv", "byte_size": 12 }),
+        );
+        fake.reply("POST /imports", 201, import("mapping"));
+        assert!(
+            block_on(start_import(
+                &api,
+                retries,
+                "products",
+                "retry.csv",
+                "text/csv",
+                b"slug,price\n",
+                None,
+                "held-upload",
+            ))
+            .is_err()
+        );
+        let replayed = block_on(start_import(
+            &api,
+            retries,
+            "products",
+            "retry.csv",
+            "text/csv",
+            b"slug,price\n",
+            None,
+            "held-upload",
+        ))
+        .unwrap();
+        assert_eq!(replayed.1, "f3");
+        let calls = fake.calls.borrow();
+        let uploads: Vec<_> = calls
+            .iter()
+            .filter(|call| call.url.ends_with("/imports/upload"))
+            .collect();
+        assert_eq!(
+            uploads[uploads.len() - 2].header("Idempotency-Key"),
+            Some("held-upload")
+        );
+        assert_eq!(
+            uploads[uploads.len() - 1].header("Idempotency-Key"),
+            Some("held-upload")
+        );
+        assert_eq!(
+            uploads[uploads.len() - 2].body,
+            uploads[uploads.len() - 1].body
+        );
     });
+}
+
+#[test]
+fn same_csv_keeps_its_upload_key_until_the_file_changes() {
+    let mut held = None;
+    let first = held_upload_key(&mut held, "catalog.csv", b"slug,price\n");
+    assert_eq!(
+        held_upload_key(&mut held, "catalog.csv", b"slug,price\n"),
+        first
+    );
+    assert_ne!(
+        held_upload_key(&mut held, "next.csv", b"slug,price\n"),
+        first
+    );
+    let replaced = held_upload_key(&mut held, "next.csv", b"slug,name\n");
+    assert_ne!(replaced, first);
+    assert_eq!(
+        held_upload_key(&mut held, "next.csv", b"slug,name\n"),
+        replaced
+    );
 }
 
 #[test]

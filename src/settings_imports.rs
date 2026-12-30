@@ -1,6 +1,8 @@
 //! CSV import and export for products and customers.
 
-use ecom_dashboard_core::{ClientError, Download, Permissions, RouteCtx, StoreClient};
+use ecom_dashboard_core::{
+    ClientError, Download, Permissions, RouteCtx, StoreClient, new_idempotency_key,
+};
 use ecom_ui::{Button, ButtonVariant, Table};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -290,6 +292,23 @@ pub async fn open_download(api: &StoreClient, path: &str) -> Result<(), ClientEr
     Ok(())
 }
 
+/// One Idempotency-Key for the chosen CSV. A different name or bytes mints a new key.
+pub fn held_upload_key(
+    held: &mut Option<(String, Vec<u8>, String)>,
+    filename: &str,
+    bytes: &[u8],
+) -> String {
+    if let Some((name, held_bytes, key)) = held.as_ref()
+        && name == filename
+        && held_bytes.as_slice() == bytes
+    {
+        return key.clone();
+    }
+    let key = new_idempotency_key();
+    *held = Some((filename.to_owned(), bytes.to_vec(), key.clone()));
+    key
+}
+
 /// Uploads one CSV and opens the import that waits for mapping.
 /// A newly chosen file replaces any held upload. The held id is reused only
 /// when the file input is empty.
@@ -301,6 +320,7 @@ pub async fn start_import(
     content_type: &str,
     bytes: &[u8],
     held: Option<String>,
+    key: &str,
 ) -> Result<(Import, String), (ClientError, Option<String>)> {
     let file_id = if !filename.is_empty() {
         let kind_type = if content_type.is_empty() {
@@ -309,7 +329,7 @@ pub async fn start_import(
             content_type
         };
         match api
-            .upload_to::<Uploaded>("/imports/upload", filename, kind_type, bytes)
+            .upload_to_with_key::<Uploaded>("/imports/upload", filename, kind_type, bytes, key)
             .await
         {
             Ok(file) => file.id,
@@ -670,6 +690,7 @@ fn upload_panel(
     let errors = RwSignal::new(Fields::new());
     let error = RwSignal::new(None::<String>);
     let held = StoredValue::new(None::<String>);
+    let upload_key = StoredValue::new(None::<(String, Vec<u8>, String)>);
     let input = NodeRef::<leptos::html::Input>::new();
     let options = Signal::derive({
         let allowed = allowed.clone();
@@ -758,6 +779,15 @@ fn upload_panel(
                         } else {
                             (String::new(), String::new(), Vec::new())
                         };
+                        let key = if filename.is_empty() {
+                            String::new()
+                        } else {
+                            let mut key = String::new();
+                            upload_key.update_value(|held_key| {
+                                key = held_upload_key(held_key, &filename, &bytes);
+                            });
+                            key
+                        };
                         match start_import(
                             &api,
                             retries,
@@ -766,6 +796,7 @@ fn upload_panel(
                             &content_type,
                             &bytes,
                             held.get_value(),
+                            &key,
                         )
                         .await
                         {
