@@ -3249,6 +3249,21 @@ async function returnsFlow({ store, base, shopper }) {
   await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/fulfillments")
     ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
     : null));
+  await page.reload();
+  await page.see("Could not load fulfillments. Retry to manage shipping for this order.");
+  await page.see("No returns on this order");
+  await page.see("Create return");
+  await page.click("Create return", card);
+  await page.see("Could not create this return. Check the quantities and try again.");
+  await checkLayouts("return-fulfillment-load-error", { desktop: true, mobile: true });
+  await page.intercepting(null);
+  await page.click("Close form");
+  await page.reload();
+  await page.see("Create return");
+
+  await page.intercepting((req) => (req.method === "GET" && new URL(req.url).pathname.endsWith("/fulfillments")
+    ? { status: 500, body: { error: { code: "internal_error", message: "boom" } } }
+    : null));
   await page.click("Create return", card);
   await page.see("Could not create this return. Check the quantities and try again.");
   await checkLayouts("return-create-load-error", { desktop: true, mobile: true });

@@ -2920,6 +2920,10 @@ impl Returns {
             let Some(shipped) = self.shipped else {
                 return false;
             };
+            let failed = shipped.state.with(|state| matches!(state, Some(Err(_))));
+            if failed {
+                return true;
+            }
             let ready = shipped.state.with(|state| {
                 state
                     .as_ref()
