@@ -1,7 +1,7 @@
 //! Gift card and store credit screens.
 
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient, store_href};
-use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table, TextField};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, ErrorState, MoneyText, Table, TextField};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 use serde::Deserialize;
@@ -86,7 +86,8 @@ impl GiftCard {
     }
 
     pub fn can_cancel(&self, permissions: &Permissions) -> bool {
-        permissions.can("write_gift_cards") && self.status == "active" && self.unused()
+        // The kernel releases an open hold and then cancels. Edit stays off while that hold exists.
+        permissions.can("write_gift_cards") && self.status == "active" && self.can_be_deleted
     }
 
     pub fn can_delete(&self, permissions: &Permissions) -> bool {
@@ -904,6 +905,57 @@ fn card_view(
     .into_any()
 }
 
+fn issue_form(
+    customer: Option<Named>,
+    api: StoredValue<StoreClient>,
+    permissions: StoredValue<std::sync::Arc<Permissions>>,
+    busy: RwSignal<bool>,
+    retries: Retries,
+    notice: RwSignal<Option<String>>,
+    list: Load<Page<StoreCredit>>,
+    cursor: RwSignal<Option<String>>,
+    nav: StoredValue<RouteCtx>,
+    store: StoredValue<String>,
+) -> AnyView {
+    let go = move |to: &str| {
+        let href = store.with_value(|s| store_href(s, to));
+        nav.with_value(|ctx| ctx.navigate(href));
+    };
+    let form = CreditForm::new(customer);
+    focus_later(if form.locked { "credit-amount".into() } else { "loyalty-customer".into() });
+    view! {
+        <Card title=t("credit.issue")>
+            <form class="stack" aria-label=t("credit.issue") novalidate
+                on:submit=move |event| {
+                    event.prevent_default();
+                    if busy.get_untracked() { return; }
+                    busy.set(true);
+                    let api = api.get_value();
+                    spawn_write(async move {
+                        if form.submit(&api, retries).await.is_some() {
+                            notice.try_set(Some(saved(t("credit.record"))));
+                            list.restart(cursor);
+                            go(CREDIT_PAGE);
+                        }
+                        busy.try_set(false);
+                    });
+                }
+            >
+                {form.fields(busy.into(), api.get_value(), permissions.get_value())}
+                <div class="actions">
+                    <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| go(CREDIT_PAGE))>
+                        {t("common.close_form")}
+                    </Button>
+                    <Button submit=true loading=busy>
+                        {move || if busy.get() { t("credit.issuing") } else { t("credit.issue") }}
+                    </Button>
+                </div>
+            </form>
+        </Card>
+    }
+    .into_any()
+}
+
 pub fn store_credits_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let writable = tenant.permissions.can("write_store_credits");
@@ -928,7 +980,6 @@ pub fn store_credits_page(ctx: RouteCtx) -> impl IntoView {
             })
     });
     let nav = StoredValue::new(ctx);
-    let go = move |to: &str| nav.with_value(|ctx| ctx.navigate(href(to)));
     let api = StoredValue::new(tenant.api.clone());
     let permissions = StoredValue::new(tenant.permissions.clone());
     let busy = RwSignal::new(false);
@@ -987,46 +1038,34 @@ pub fn store_credits_page(ctx: RouteCtx) -> impl IntoView {
             <Banner message=error/>
             {move || creating.get().then(|| {
                 notice.set(None);
-                let ready = named.and_then(|load| load.state.get());
-                if preset_customer.is_some() && !matches!(ready, Some(Ok(_))) {
-                    return view! { <Card title=t("credit.issue")><p class="eu-label" role="status">{t("credit.form_loading")}</p></Card> }.into_any();
-                }
-                let customer = match ready {
-                    Some(Ok(named)) => Some(named),
-                    _ => None,
+                let close = move || view! {
+                    <Button variant=ButtonVariant::Outline on_click=Callback::new(move |_| {
+                        let href = store.with_value(|s| store_href(s, CREDIT_PAGE));
+                        nav.with_value(|ctx| ctx.navigate(href));
+                    })>
+                        {t("common.close_form")}
+                    </Button>
                 };
-                let form = CreditForm::new(customer);
-                focus_later(if form.locked { "credit-amount".into() } else { "loyalty-customer".into() });
-                view! {
-                    <Card title=t("credit.issue")>
-                        <form class="stack" aria-label=t("credit.issue") novalidate
-                            on:submit=move |event| {
-                                event.prevent_default();
-                                if busy.get_untracked() { return; }
-                                busy.set(true);
-                                let api = api.get_value();
-                                spawn_write(async move {
-                                    if form.submit(&api, retries).await.is_some() {
-                                        notice.try_set(Some(saved(t("credit.record"))));
-                                        list.restart(cursor);
-                                        go(CREDIT_PAGE);
-                                    }
-                                    busy.try_set(false);
-                                });
-                            }
-                        >
-                            {form.fields(busy.into(), api.get_value(), permissions.get_value())}
-                            <div class="actions">
-                                <Button variant=ButtonVariant::Outline disabled=busy on_click=Callback::new(move |_| go(CREDIT_PAGE))>
-                                    {t("common.close_form")}
-                                </Button>
-                                <Button submit=true loading=busy>
-                                    {move || if busy.get() { t("credit.issuing") } else { t("credit.issue") }}
-                                </Button>
-                            </div>
-                        </form>
-                    </Card>
-                }.into_any()
+                if preset_customer.is_some() {
+                    let Some(load) = named else {
+                        return ().into_any();
+                    };
+                    return match load.state.get() {
+                        None => view! {
+                            <Card title=t("credit.issue")>
+                                <p class="eu-label" role="status">{t("credit.form_loading")}</p>
+                            </Card>
+                        }.into_any(),
+                        Some(Err(_)) => view! {
+                            <Card title=t("credit.issue")>
+                                <ErrorState message=t("credit.customer_load_error") on_retry=Callback::new(move |_| load.reload())/>
+                                <div class="actions">{close()}</div>
+                            </Card>
+                        }.into_any(),
+                        Some(Ok(customer)) => issue_form(Some(customer), api, permissions, busy, retries, notice, list, cursor, nav, store),
+                    };
+                }
+                issue_form(None, api, permissions, busy, retries, notice, list, cursor, nav, store)
             })}
             {context.view_as(Some(5), t("credit.loading"), t("credit.error"), move |context: Context| {
                 list.view_as(Some(5), t("credit.loading"), t("credit.error"), move |page: Page<StoreCredit>| {

@@ -3100,6 +3100,32 @@ async function loyalty({ store, base, shopper }) {
   await page.see("This removes the unused store credit from the customer.");
   await page.click("Delete store credit", "dialog[open]");
   await page.see("Store credit deleted.");
+  await page.goto(`${credits}?new&customer=00000000-0000-4000-8000-000000000000`);
+  await page.see("Could not load this customer. Retry, or return to store credit.");
+  await page.see("Retry load");
+  assert.equal((await page.text()).includes("Loading store credit form"), false);
+  await checkLayouts("store-credit-customer-error", { desktop: true, mobile: true });
+  await page.click("Close form");
+  await page.see("Sorry");
+
+  step("held gift card cancel");
+  const held = await api("POST", "/admin/gift_cards", staff, { amount: "8" });
+  const holdCart = await api("POST", "/store/carts", shopper, {});
+  const holder = { ...shopper, "x-ecom-cart-token": holdCart.token };
+  const holdMug = await api("POST", "/admin/products", staff, { name: "Hold mug", price: { amount: "20.00", currency: "USD" } });
+  await api("POST", `/admin/products/${holdMug.id}/activate`, staff, {});
+  const holdAt = (await api("GET", "/admin/stock_locations", staff)).data[0];
+  await api("POST", "/admin/stock_levels/bulk_upsert", staff, { stock_levels: [{ variant_id: holdMug.default_variant_id, stock_location_id: holdAt.id, count_on_hand: 2 }] });
+  await api("POST", `/store/carts/${holdCart.id}/items`, holder, { variant_id: holdMug.default_variant_id, quantity: 1 });
+  await api("POST", `/store/carts/${holdCart.id}/discount_codes`, holder, { code: held.code });
+  await page.goto(`${cards}?edit=${held.id}`);
+  await page.see(held.code);
+  assert.equal(await page.disabled("Edit gift card"), undefined);
+  await page.see("Cancel gift card");
+  await checkLayouts("gift-card-held", { desktop: true, mobile: true });
+  await page.click("Cancel gift card");
+  await page.click("Cancel gift card", "dialog[open]");
+  await page.see("Gift card canceled.");
 
   step("order stored value");
   const ware = await api("POST", "/admin/products", staff, { name: "Gift mug", price: { amount: "20.00", currency: "USD" } });

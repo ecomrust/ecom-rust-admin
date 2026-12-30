@@ -5,7 +5,7 @@ use ecom_dashboard_core::{Permissions, StoreClient};
 use ecom_rust_admin::api::Retries;
 use ecom_rust_admin::locale::t;
 use ecom_rust_admin::loyalty::{
-    CardForm, CreditForm, GiftCard, Named, StoreCredit, card_rows, cards_path, credit_rows,
+    CardForm, CreditForm, GiftCard, Named, StoreCredit, Usage, card_rows, cards_path, credit_rows,
     credits_path, loyalty_error,
 };
 use futures_executor::block_on;
@@ -106,9 +106,23 @@ fn unused_gift_card_edits_send_only_changes() {
         let mut used = stored.clone();
         used.amount_used = "5.00".into();
         used.usage = Some(vec![]);
-        assert!(!used.can_edit(&writer) && !used.can_cancel(&writer));
         used.can_be_deleted = false;
-        assert!(!used.can_delete(&writer));
+        assert!(!used.can_edit(&writer) && !used.can_cancel(&writer) && !used.can_delete(&writer));
+
+        let mut held = stored.clone();
+        held.amount_used = "8.00".into();
+        held.amount_remaining = "17.00".into();
+        held.can_be_deleted = true;
+        held.usage = Some(vec![Usage {
+            id: "h1".into(),
+            order_id: None,
+            amount: "8.00".into(),
+            status: "held".into(),
+            created_at: "2026-12-30T10:00:00Z".into(),
+        }]);
+        assert!(!held.can_edit(&writer) && held.can_cancel(&writer) && held.can_delete(&writer));
+        held.can_be_deleted = false;
+        assert!(!held.can_cancel(&writer));
 
         let html = card_rows(vec![stored], &|p| format!("/admin/s1/{p}"), "UTC").to_html();
         assert!(html.contains("holiday-1") && html.contains("USD 25.00"));
@@ -182,5 +196,32 @@ fn store_credit_issue_and_list_follow_the_kernel() {
             loyalty_error(&err, "x", &[]),
             "This store credit has been used and cannot be deleted."
         );
+    });
+}
+
+#[test]
+fn a_retried_store_credit_issue_reuses_its_key() {
+    run(|fake, api| {
+        let form = CreditForm::new(Some(Named {
+            id: "c1".into(),
+            email: "ada@example.com".into(),
+            full_name: None,
+        }));
+        form.amount.set("10".into());
+        let retries = Retries::new();
+        fake.drop_next("POST /customers/c1/store_credits");
+        assert!(block_on(form.submit(&api, retries)).is_none());
+        fake.reply("POST /customers/c1/store_credits", 201, credit());
+        assert!(block_on(form.submit(&api, retries)).is_some());
+        let keys: Vec<_> = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.method == "POST")
+            .map(|call| call.header("Idempotency-Key").unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        assert!(!keys[0].is_empty());
     });
 }

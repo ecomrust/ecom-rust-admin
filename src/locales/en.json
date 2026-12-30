@@ -986,6 +986,7 @@
   "credit.error": "Could not load store credit. Retry, or sign in again if your session expired.",
   "credit.form_help": "Choose a customer and enter an amount. Add a note to record why it was issued.",
   "credit.form_loading": "Loading store credit form",
+  "credit.customer_load_error": "Could not load this customer. Retry, or return to store credit.",
   "credit.save_error": "Could not issue store credit. Check the customer and amount and try again.",
   "credit.customer": "Customer",
   "credit.customer_required": "Choose a customer.",
