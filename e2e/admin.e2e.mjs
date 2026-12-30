@@ -569,6 +569,7 @@ async function run() {
   await digitalGoods({ store, base, shopper });
   await pickup({ store, base, shopper });
   await loyalty({ store, base, shopper });
+  await csvImportExport({ store, base });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -984,8 +985,9 @@ async function deliverySettings({ store, base }) {
   await page.see("Stock locations");
   await as(["write_customers"]);
   await page.goto(`${base}/settings`);
-  await page.see("No settings available");
-  await checkLayouts("settings-empty");
+  await page.see("Imports and exports");
+  assert.ok(!(await page.text()).includes("No settings available"));
+  await checkLayouts("settings-imports");
   await page.rewriting((req, body) => (req.url.endsWith("/delivery_methods") ? { ...body, data: [] } : null));
   await page.goto(url);
   await page.see("No delivery methods yet");
@@ -3175,5 +3177,113 @@ async function loyalty({ store, base, shopper }) {
   await page.rewriting(null);
   await loadFails("/gift_cards", cards, "Could not load gift cards. Retry, or sign in again if your session expired.");
   await loadFails("/store_credits", credits, "Could not load store credit. Retry, or sign in again if your session expired.");
+}
+
+async function csvImportExport({ store, base }) {
+  const staff = await staffHeaders(store);
+  const imports = `${base}/settings/imports`;
+  const productsCsv = join(kernel.dir, "products.csv");
+  const customersCsv = join(kernel.dir, "customers.csv");
+  const badCsv = join(kernel.dir, "notes.txt");
+  writeFileSync(productsCsv, "slug,sku,name,price\ncsv-mug,CSV-MUG,Csv Mug,9.00\n");
+  writeFileSync(
+    customersCsv,
+    "email,first_name,last_name\ncsv-ann@example.com,Ann,Lee\nnot-an-email,Bad,Row\n",
+  );
+  writeFileSync(badCsv, "not a csv");
+
+  step("csv import and export");
+  await page.goto(`${base}/products`);
+  await page.see("Import CSV");
+  await page.see("Export CSV");
+  await checkLayouts("product-csv-actions", { desktop: true, mobile: true });
+  await page.click("Import CSV");
+  await until("import form", async () => (await page.path()).includes("import=new"));
+  await page.see("Choose what to import and select a CSV file up to 100 MB.");
+  await page.click("Upload CSV");
+  await page.see("Choose a CSV file to upload.");
+  await page.upload("#import-file", badCsv);
+  await page.click("Upload CSV");
+  await page.see("Choose a .csv file.");
+  assert.equal(
+    (await page.text()).includes("Could not upload this CSV. Check that the file is UTF-8 with one header row and try again."),
+    false,
+  );
+  await page.upload("#import-file", productsCsv);
+  await page.click("Download template");
+  await page.click("Upload CSV");
+  await page.see("Column mapping");
+  await page.see("Match each field with a column from your file. Required fields must be mapped.");
+  await checkLayouts("csv-mapping", { desktop: true, mobile: true });
+  await page.click("Start import");
+  await until("product import finished", async () => (await page.text()).includes("Completed"), 30000);
+  const imported = (await api("GET", "/admin/products?filter[search][contains]=CSV-MUG", staff)).data;
+  assert.equal(imported[0]?.name, "Csv Mug");
+
+  await page.goto(`${base}/customers`);
+  await page.click("Import CSV");
+  await page.upload("#import-file", customersCsv);
+  await page.click("Upload CSV");
+  await page.see("Column mapping");
+  await page.click("Start import");
+  await until("customer import finished", async () => (await page.text()).includes("Completed"), 30000);
+  await page.see("Retry failed rows");
+  await page.click("Failed");
+  await page.see("Failed");
+  await page.see("email is invalid");
+  await checkLayouts("csv-failed-rows", { desktop: true });
+
+  await page.goto(`${base}/products`);
+  await page.click("Export CSV");
+  await until("product export ready", async () => (await page.text()).includes("Download CSV"), 30000);
+  await page.click("Download CSV");
+
+  const held = await api("POST", "/admin/exports", staff, { kind: "products", filters: [] });
+  let holdPending = true;
+  await page.rewriting((req, body) => {
+    if (!holdPending || req.method !== "GET") return null;
+    if (!new URL(req.url).pathname.endsWith(`/exports/${held.id}`)) return null;
+    return { ...body, status: "pending" };
+  });
+  await page.goto(`${imports}?export=${encodeURIComponent(held.id)}`);
+  await page.see("Preparing export");
+  await checkLayouts("csv-export-held", { desktop: true, mobile: true });
+  page.requests.length = 0;
+  const watchUntil = Date.now() + 20000;
+  await until("held export still preparing", async () => Date.now() >= watchUntil, 25000);
+  const heldText = await page.text();
+  assert.equal(
+    heldText.includes("This export is still running. Come back to Imports and exports to download it."),
+    false,
+  );
+  assert.equal(heldText.includes("Preparing export"), true);
+  const polls = page.requests.filter(
+    (request) => request.method === "GET" && new URL(request.url).pathname.endsWith(`/exports/${held.id}`),
+  ).length;
+  assert.ok(polls >= 7 && polls <= 14, `held export sent ${polls} polls in 20 seconds`);
+  holdPending = false;
+  await until("held export ready", async () => (await page.text()).includes("Download CSV"), 10000);
+  await checkLayouts("csv-export-held-ready", { desktop: true });
+  await page.rewriting(null);
+
+  await page.goto(imports);
+  await page.see("Imports and exports");
+  await page.see("IMP1");
+  await page.see("EXP1");
+  await checkLayouts("csv-imports", { desktop: true, mobile: true });
+
+  await loadFails("/imports", imports, "Could not load imports. Retry, or sign in again if your session expired.");
+  await page.goto(imports);
+  await page.see("IMP1");
+
+  await as(["read_products"]);
+  await page.goto(`${base}/products`);
+  await page.see("Export CSV");
+  assert.equal((await page.text()).includes("Import CSV"), false);
+  await as(["write_products"]);
+  await page.goto(imports);
+  await page.see("Import CSV");
+  await page.settled();
+  await page.rewriting(null);
 }
 

@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 use crate::api::{self, Context, Product};
 use crate::locale::{items, t};
+use crate::settings_imports::ListCsvActions;
 use crate::ui::{Badge, EmptyState, Header, LinkButton, Load, date};
 
 pub fn tenant(ctx: &RouteCtx) -> TenantCtx {
@@ -82,6 +83,9 @@ pub fn products_page(ctx: RouteCtx) -> impl IntoView {
         async move { api::products(&api, &term).await }
     });
     let create = move || view! { <LinkButton href=new_href.clone() label=t("products.create")/> };
+    let readable = tenant.permissions.can("read_products");
+    let import_href = tenant.href("settings/imports?import=new&kind=products");
+    let api = tenant.api.clone();
     let header = {
         let shown = header_action(list, writable);
         let create = create.clone();
@@ -91,6 +95,14 @@ pub fn products_page(ctx: RouteCtx) -> impl IntoView {
     view! {
         <div class="stack page">
             <Header title=t("products.title")>{header}</Header>
+            <ListCsvActions
+                api=api.clone()
+                kind="products"
+                write=writable
+                read=readable
+                href=import_href.clone()
+                search=search
+            />
             <form
                 class="search"
                 role="search"

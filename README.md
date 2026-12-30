@@ -30,3 +30,5 @@ ECOM_BIN=/path/to/ecom node e2e/admin.e2e.mjs
 Set `CHROME_BIN` to use another Chrome, and `E2E_SCREENSHOTS=<dir>` to save screenshots. Without `ECOM_BIN` the script skips.
 
 The Stripe payment method steps use the `stripe-mock` binary from the kernel's `ecom-test-support` crate. The test looks for it beside `ECOM_BIN`, or at `STRIPE_MOCK_BIN` when that is set. Without it those steps are skipped and the test says so.
+
+Staff import and export product and customer CSV from the product and customer lists, and from Settings → Imports and exports. The portal uploads the file and maps columns; the kernel parses the CSV.
