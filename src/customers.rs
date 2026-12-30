@@ -13,6 +13,7 @@ use crate::locale::{items, t};
 use crate::loyalty::{Named, customer_credits};
 use crate::orders::{Order, order_rows};
 use crate::products::{load_with, tenant};
+use crate::settings_imports::ListCsvActions;
 use crate::transfers::take_flag;
 use crate::ui::{
     Banner, Card, Checkbox, CopyButton, EmptyState, Fields, Header, LinkButton, Load, Pager, date,
@@ -451,6 +452,20 @@ pub fn customers_page(ctx: RouteCtx) -> impl IntoView {
             <Header title=t("customers.title")>
                 {move || (shown.get() && !creating.get()).then(create)}
             </Header>
+            {move || {
+                (!creating.get()).then(|| {
+                    view! {
+                        <ListCsvActions
+                            api=api.get_value()
+                            kind="customers"
+                            write=writable
+                            read=true
+                            href=href("settings/imports?import=new&kind=customers")
+                            search=search
+                        />
+                    }
+                })
+            }}
             <Banner message=notice tone="success"/>
             {form_view}
             <form

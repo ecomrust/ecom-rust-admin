@@ -584,11 +584,18 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
         ),
         (
             t("settings.developer"),
-            vec![(
-                Route::Webhooks,
-                crate::settings_webhooks::PAGE,
-                t("webhooks.title"),
-            )],
+            vec![
+                (
+                    Route::Webhooks,
+                    crate::settings_webhooks::PAGE,
+                    t("webhooks.title"),
+                ),
+                (
+                    Route::Imports,
+                    crate::settings_imports::PAGE,
+                    t("imports.title"),
+                ),
+            ],
         ),
     ]
     .into_iter()
