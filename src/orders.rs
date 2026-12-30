@@ -2225,7 +2225,7 @@ impl Download {
         } else if self.expired {
             "expired"
         } else if self.access_limit_exceeded {
-            "limit_reached"
+            "limit reached"
         } else {
             "unavailable"
         }

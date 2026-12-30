@@ -216,7 +216,7 @@ fn downloads_show_for_digital_orders_and_reset() {
         ));
 
         let html = download_summary(&spent, "UTC").to_html();
-        assert!(html.contains("2 / 2") && html.contains("limit_reached"));
+        assert!(html.contains("2 / 2") && html.contains("limit reached"));
         assert!(html.contains("Never") && !html.contains("secret-token"));
 
         fake.reply("POST /digital_links/d1/reset", 200, link(0));

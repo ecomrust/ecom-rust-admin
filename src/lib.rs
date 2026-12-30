@@ -10,6 +10,7 @@ pub mod product_form;
 pub mod products;
 pub mod promotions;
 pub mod settings_delivery;
+pub mod settings_locations;
 pub mod settings_payments;
 pub mod settings_taxes;
 pub mod settings_webhooks;
@@ -42,6 +43,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Taxes, settings_taxes::taxes_page)
         .page(Route::Delivery, settings_delivery::delivery_page)
         .page(Route::DeliveryMethod, settings_delivery::method_page)
+        .page(Route::StockLocations, settings_locations::locations_page)
         .page(Route::Webhooks, settings_webhooks::webhooks_page)
         .page(Route::Webhook, settings_webhooks::webhook_page)
 }

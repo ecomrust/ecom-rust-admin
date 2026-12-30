@@ -212,3 +212,40 @@ fn transit_days_name_a_single_bound() {
         assert_eq!(m.transit(), want);
     }
 }
+
+#[test]
+fn pickup_methods_send_their_locations() {
+    run(|fake, api| {
+        let form = MethodForm::new(None);
+        form.name.set("Counter".into());
+        form.amount.set("0".into());
+        form.zone.set("z1".into());
+        form.delivery.set("pickup");
+        assert_eq!(form.call(None), None);
+        assert!(
+            form.errors
+                .get_untracked()
+                .contains_key("stock_location_ids")
+        );
+        form.locations.set(vec!["l1".into()]);
+        let mut pickup = method("pickup");
+        pickup["delivery_zone"] = Value::Null;
+        pickup["delivery_zone_id"] = Value::Null;
+        pickup["stock_location_ids"] = json!(["l1"]);
+        fake.reply("POST /delivery_methods", 201, pickup.clone());
+        let created = block_on(form.submit(&api, None)).unwrap();
+        let sent = &fake.bodies("POST /delivery_methods")[0];
+        assert_eq!(sent["fulfillment_type"], "pickup");
+        assert_eq!(sent["delivery_zone_id"], Value::Null);
+        assert_eq!(sent["stock_location_ids"], json!(["l1"]));
+
+        let details = method_details(&created).to_html();
+        assert!(details.contains("Pickup locations") && !details.contains("Everywhere"));
+        let edit = MethodForm::new(Some(&created));
+        assert_eq!(edit.delivery.get_untracked(), "pickup");
+        edit.delivery.set("shipping");
+        let body = edit.call(Some("m1")).unwrap().body.unwrap();
+        assert_eq!(body["fulfillment_type"], "shipping");
+        assert!(body.get("stock_location_ids").is_none());
+    });
+}

@@ -566,6 +566,8 @@ async function run() {
   await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
   await webhooks({ store, base });
   await customers({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  await digitalGoods({ store, base, shopper });
+  await pickup({ store, base, shopper });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -912,7 +914,7 @@ async function deliverySettings({ store, base }) {
   await page.see("CA, MX, US");
 
   await page.click("Create delivery method");
-  await page.see("Name the method and set its shipping rate.");
+  await page.see("Name the method, choose shipping or pickup, and set its rate.");
   await page.click("Create delivery method", "form");
   await page.see("Could not save this delivery method. Fix the highlighted fields and save again.");
   await page.fill("#method-name", "Express");
@@ -977,6 +979,9 @@ async function deliverySettings({ store, base }) {
   await page.see("Express Plus");
   assert.equal(await page.disabled("Save delivery method"), undefined);
   await as(["read_stock"]);
+  await page.goto(`${base}/settings`);
+  await page.see("Stock locations");
+  await as(["write_customers"]);
   await page.goto(`${base}/settings`);
   await page.see("No settings available");
   await checkLayouts("settings-empty");
@@ -2657,4 +2662,328 @@ async function customers({ store, base, shopper, variant, method }) {
   await until("deleted flag dropped", async () => !(await page.path()).includes("?"));
   await page.see("25 items");
   await page.gone("mina@example.com");
+}
+
+async function checkout(shopper, variant, patch) {
+  const cart = await api("POST", "/store/carts", shopper, {});
+  const guest = { ...shopper, "x-ecom-cart-token": cart.token };
+  const path = `/store/carts/${cart.id}`;
+  await api("POST", `${path}/items`, guest, { variant_id: variant, quantity: 1 });
+  await api("PATCH", path, guest, { email: "pick@example.com", ...patch });
+  const pay = await api("GET", `${path}/payment_methods`, guest);
+  await api("POST", `${path}/payments`, guest, { payment_method_id: pay.data[0].id });
+  const ready = await api("GET", path, guest);
+  return (await api("POST", `${path}/complete`, guest, { expected_total: ready.total })).order;
+}
+
+async function digitalGoods({ store, base, shopper }) {
+  const staff = await staffHeaders(store);
+  const assets = 'section[aria-label="Digital assets"]';
+  const downloads = 'section[aria-label="Downloads"]';
+  const uploadError = "Could not upload this file. Choose another file or try again.";
+  const selected = (selector) => page.eval((s) => document.querySelector(s)?.selectedOptions[0]?.text, selector);
+  const refuse = (verb, suffix, status, code) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+  const profiles = (await api("GET", "/admin/delivery_profiles", staff)).data;
+  const digital = profiles.find((p) => p.kind === "digital");
+
+  step("digital product");
+  await page.goto(`${base}/products/new`);
+  await page.fill("#name", "Glaze Guide");
+  await page.fill("#price-0", "12.00");
+  await until("delivery options", () => page.exists("#delivery-profile"));
+  assert.equal(await selected("#delivery-profile"), "Physical item");
+  assert.equal(await page.exists(assets), false);
+  await page.choose("#delivery-profile", "Digital download");
+  await page.see("Save the product to upload download files.");
+  await checkLayouts("digital-new");
+  await page.click("Save product");
+  await until("saved product", async () => !(await page.path()).endsWith("/new"));
+  const id = (await page.path()).split("/").pop();
+  const url = `${base}/products/${id}`;
+  const product = await api("GET", `/admin/products/${id}`, staff);
+  assert.equal(product.delivery_profile_id, digital.id);
+  const list = async () => (await api("GET", `/admin/products/${id}/digital_assets`, staff)).data;
+  await page.see("No download files yet");
+  await page.see("Choose a file for this variant. It is stored privately.");
+  assert.equal(await selected("#delivery-profile"), "Digital download");
+  assert.equal(await selected("#digital-variant"), "Default variant");
+  await checkLayouts("digital-empty");
+
+  const file = join(kernel.dir, "glaze-guide.pdf");
+  writeFileSync(file, "%PDF-1.4 glaze guide");
+  const big = join(kernel.dir, "big.pdf");
+  writeFileSync(big, Buffer.alloc(6 * 1024 * 1024 + 1));
+  await page.click("Upload download file");
+  await page.see(uploadError);
+  await page.see("Choose a file to upload.");
+  await page.upload("#digital-file", big);
+  await page.fill("#digital-limit", "0");
+  await page.click("Upload download file");
+  await page.see("Choose a file of 6 MB or less.");
+  await until("limit error", () => page.exists('#digital-limit[aria-invalid="true"]'));
+  await checkLayouts("digital-error");
+  await page.upload("#digital-file", file);
+  await page.fill("#digital-limit", "1");
+  await refuse("POST", "/files", 500, "internal_error");
+  await page.click("Upload download file");
+  await until("upload refused", () => page.eval((a) => document.querySelector(`${a} form .banner`)?.innerText.startsWith("Could not upload"), assets));
+  await page.intercepting(null);
+  page.requests.length = 0;
+  await page.click("Upload download file");
+  await page.see("Download file added.");
+  assert.ok(page.requests.some((r) => r.method === "POST" && r.url.endsWith("/files?visibility=private")));
+  assert.equal(page.requests.some((r) => r.method === "POST" && r.url.endsWith("/files")), false);
+  const [asset] = await list();
+  assert.equal(asset.filename, "glaze-guide.pdf");
+  assert.equal(asset.authorized_clicks, 1);
+  assert.equal(await page.value("#digital-limit"), "");
+  await checkLayouts("digital-assets", { desktop: true, mobile: true });
+
+  const extra = join(kernel.dir, "extra.txt");
+  writeFileSync(extra, "extra");
+  await page.upload("#digital-file", extra);
+  await page.click("Upload download file");
+  await until("second asset", () => page.exists('li[aria-label="extra.txt"]'));
+  await page.click("Remove download file", 'li[aria-label="extra.txt"]');
+  await page.see("Buyers will lose access to this file.");
+  await page.click("Keep download file", "dialog[open]");
+  await until("dialog closed", async () => !(await page.exists("dialog[open]")));
+  await refuse("DELETE", `/digital_assets/${(await list()).find((a) => a.filename === "extra.txt").id}`, 500, "internal_error");
+  await page.click("Remove download file", 'li[aria-label="extra.txt"]');
+  await page.click("Remove download file", "dialog[open]");
+  await page.see("Could not remove this download file.");
+  await page.intercepting(null);
+  await page.click("Remove download file", 'li[aria-label="extra.txt"]');
+  await page.click("Remove download file", "dialog[open]");
+  await page.see("Download file removed.");
+  assert.equal((await list()).length, 1);
+
+  await page.choose("#delivery-profile", "Physical item");
+  await until("assets hidden", async () => !(await page.exists(assets)));
+  await page.choose("#delivery-profile", "Digital download");
+  await until("assets back", () => page.exists('li[aria-label="glaze-guide.pdf"]'));
+  await loadFails("/delivery_profiles", url, "Could not load tax and delivery options. Retry to change them.");
+  await loadFails(`/products/${id}/digital_assets`, url, "Could not load download files. Retry to view them.");
+  await as(["read_products"]);
+  await page.goto(url);
+  await until("read-only assets", () => page.exists('li[aria-label="glaze-guide.pdf"]'));
+  assert.equal(await page.eval(() => document.querySelector("#delivery-profile").disabled), true);
+  assert.equal(await page.disabled("Remove download file"), undefined);
+  assert.equal(await page.exists("#digital-file"), false);
+  await page.rewriting(null);
+
+  step("order downloads");
+  await api("POST", `/admin/products/${id}/activate`, staff, {});
+  const order = await checkout(shopper, product.default_variant_id, {});
+  const orderUrl = `${base}/orders/${order.id}`;
+  const links = async () => (await api("GET", `/admin/digital_links?filter[order_id][eq]=${order.id}`, staff)).data;
+  await page.goto(orderUrl);
+  await page.see("No downloads issued yet");
+  await page.see("Deliver downloads");
+  await checkLayouts("downloads-empty");
+  await page.click("Capture payment", 'section[aria-label="Payment"]');
+  await page.click("Capture payment", 'form[aria-label="Capture payment"]');
+  await page.click("Capture payment", "dialog[open]");
+  await until("downloads issued", () => page.exists(`${downloads} li`), 20000);
+  await page.see("0 / 1");
+  const [link] = await links();
+  const res = await fetch(`${kernel.origin}/api/v1/store/digital_links/${link.token}`, { headers: shopper, redirect: "manual" });
+  assert.equal(res.status, 302);
+  await page.reload();
+  await page.see("1 / 1");
+  await page.see("limit reached");
+  assert.ok(!(await page.text()).includes(link.token));
+  await checkLayouts("downloads", { desktop: true, mobile: true });
+  await refuse("POST", "/reset", 500, "internal_error");
+  await page.click("Reset download");
+  await page.see("Could not reset this download.");
+  await checkLayouts("downloads-error");
+  await page.intercepting(null);
+  await page.click("Reset download");
+  await page.see("Download reset.");
+  await page.see("0 / 1");
+  assert.equal((await links())[0].access_counter, 0);
+  await loadFails("/digital_links", orderUrl, "Could not load download links. Retry to view them.");
+  await as(["read_orders"]);
+  await page.goto(orderUrl);
+  await page.see("0 / 1");
+  assert.equal(await page.disabled("Reset download"), undefined);
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/digital_links")
+    ? { ...body, data: body.data.map((l) => ({ ...l, filename: "x".repeat(200) })) }
+    : null));
+  await page.goto(orderUrl);
+  await page.see("x".repeat(200));
+  await checkLayouts("downloads-long");
+  await page.rewriting(null);
+}
+
+async function pickup({ store, base, shopper }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/settings/stock-locations`;
+  const locations = async () => (await api("GET", "/admin/stock_locations", staff)).data;
+  const saveError = "Could not save this stock location. Fix the highlighted fields and save again.";
+  const create = () => page.click("Create stock location", 'form[aria-label="Create stock location"]');
+  const refuse = (verb, suffix, status, code) => page.intercepting((req) => (req.method === verb && new URL(req.url).pathname.endsWith(suffix)
+    ? { status, body: { error: { code, message: "refused" } } }
+    : null));
+
+  step("pickup without locations");
+  const delivery = `${base}/settings/delivery`;
+  await page.goto(`${delivery}?new`);
+  await page.click("Store pickup");
+  await page.see("No pickup locations yet");
+  assert.equal(await page.exists("#method-zone"), false);
+  await checkLayouts("pickup-no-locations");
+  await page.click("Stock locations", "main");
+  await until("locations", async () => (await page.path()).endsWith("/settings/stock-locations"));
+
+  step("stock locations");
+  const home = (await locations()).find((l) => l.is_default);
+  await page.see(home.name);
+  assert.equal(await accents(), 1);
+  await checkLayouts("stock-locations", { desktop: true, mobile: true });
+  await page.click(home.name);
+  await page.see("The default stock location stays active and cannot be deleted.");
+  assert.equal(await page.disabled("Delete stock location"), undefined);
+  assert.equal(await page.eval(() => [...document.querySelectorAll("label.check")].find((l) => l.innerText.trim() === "Active").querySelector("input").matches(":disabled")), true);
+  await page.click("Close form");
+
+  await page.click("Create stock location");
+  await page.see("Name this location and enter its address.");
+  await create();
+  await page.see(saveError);
+  await page.click("Close form");
+  await until("form closed", async () => !(await page.exists("#location-name")));
+  await page.click("Create stock location");
+  await page.fill("#location-name", "Front Counter");
+  await page.click("Store", "form");
+  await page.fill("#location-address1", "5 Main");
+  await page.fill("#location-city", "Austin");
+  await page.fill("#location-country_code", "us");
+  assert.equal(await page.exists("#location-instructions"), false);
+  await page.click("Offer pickup");
+  await page.fill("#location-instructions", "Ask at the counter.");
+  assert.equal(await accents(), 1);
+  await checkLayouts("stock-location-form", { desktop: true, mobile: true });
+  await page.fill("#location-country_code", "USA");
+  await create();
+  await page.see("Enter a two-letter country code, such as US.");
+  await checkLayouts("stock-location-error");
+  await page.fill("#location-country_code", "us");
+  await page.fill("#location-name", home.name);
+  await create();
+  await page.see("That name is already in use. Choose another name.");
+  await page.fill("#location-name", "Front Counter");
+  await create();
+  await page.see("Stock location saved.");
+  await until("pickup offered", () => page.eval(() => [...document.querySelectorAll("td")].some((td) => td.innerText === "Offered")));
+  const counter = (await locations()).find((l) => l.name === "Front Counter");
+  assert.equal(counter.kind, "store");
+  assert.equal(counter.country_code, "US");
+  assert.equal(counter.pickup_enabled, true);
+  assert.equal(counter.pickup_instructions, "Ask at the counter.");
+
+  await page.click("Front Counter");
+  await until("location editor", async () => (await page.value("#location-instructions")) === "Ask at the counter.");
+  await page.fill("#location-postal_code", "78701");
+  await page.click("Save stock location");
+  await page.see("Stock location saved.");
+  assert.equal((await api("GET", `/admin/stock_locations/${counter.id}`, staff)).postal_code, "78701");
+
+  await page.fill("#search", "nothing");
+  await page.click("Search stock locations");
+  await page.see("No matches for this search");
+  await checkLayouts("stock-locations-no-match");
+  await page.fill("#search", "austin");
+  await page.click("Search stock locations");
+  await page.see("Front Counter");
+
+  step("pickup method");
+  await page.goto(`${delivery}?new`);
+  await page.fill("#method-name", "Collect in store");
+  await page.click("Store pickup");
+  await page.fill("#method-amount", "0");
+  await page.click("Front Counter");
+  await checkLayouts("pickup-method-form", { desktop: true, mobile: true });
+  await page.click("Front Counter");
+  await page.click("Create delivery method", "form");
+  await page.see("Choose from 1 to 100 pickup locations.");
+  await checkLayouts("pickup-method-error");
+  await page.click("Front Counter");
+  await page.click("Create delivery method", "form");
+  await page.see("Delivery method saved.");
+  const method = (await api("GET", "/admin/delivery_methods", staff)).data.find((m) => m.name === "Collect in store");
+  assert.equal(method.fulfillment_type, "pickup");
+  assert.deepEqual(method.stock_location_ids, [counter.id]);
+  const methodUrl = `${delivery}/methods/${method.id}`;
+  await page.click("Collect in store");
+  await until("pickup editor", () => page.eval(() => [...document.querySelectorAll("label.check")].some((l) => l.innerText.trim() === "Front Counter" && l.querySelector("input").checked)));
+  await page.click("Shipping", "form");
+  await until("zone shown", () => page.exists("#method-zone"));
+  await page.click("Store pickup", "form");
+  await page.click("Save delivery method");
+  await page.see("Delivery method saved.");
+  assert.deepEqual((await api("GET", `/admin/delivery_methods/${method.id}`, staff)).stock_location_ids, [counter.id]);
+  await checkLayouts("pickup-method");
+  await loadFails("/stock_locations", methodUrl, "Could not load stock locations. Retry to view them.");
+  await as(["read_delivery_methods", "write_delivery_methods"]);
+  await page.goto(methodUrl);
+  await page.see("You need access to inventory to choose pickup locations.");
+  await as(["read_delivery_methods", "read_stock"]);
+  await page.goto(methodUrl);
+  await page.see("Front Counter");
+  await page.rewriting(null);
+
+  step("pickup order");
+  const tote = await api("POST", "/admin/products", staff, { name: "Tote", price: { amount: "20.00", currency: "USD" } });
+  await api("POST", `/admin/products/${tote.id}/activate`, staff, {});
+  await api("POST", "/admin/stock_levels/bulk_upsert", staff, { stock_levels: [{ variant_id: tote.default_variant_id, stock_location_id: counter.id, count_on_hand: 3 }] });
+  const order = await checkout(shopper, tote.default_variant_id, { delivery_method_id: method.id, preferred_stock_location_id: counter.id });
+  await page.goto(`${base}/orders/${order.id}`);
+  await page.see("Mark ready for pickup");
+  assert.equal(await page.exists('section[aria-label="Downloads"]'), false);
+  await page.click("Mark ready for pickup", ".page-header");
+  await page.see("Choose how many units of each item are going out.");
+  assert.equal(await page.exists("#carrier"), false);
+  await page.click("Mark ready for pickup", 'form[aria-label="Mark ready for pickup"]');
+  await page.see("Mark picked up");
+  await checkLayouts("pickup-order");
+
+  step("stock location permissions and errors");
+  await as(["read_stock"]);
+  await page.goto(`${url}?edit=${counter.id}`);
+  await page.see("Ask at the counter.");
+  assert.equal(await page.exists("#location-name"), false);
+  assert.ok(!(await page.text()).includes("Create stock location"));
+  await checkLayouts("stock-location-read-only");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/stock_locations") ? { ...body, data: [] } : null));
+  await page.goto(url);
+  await page.see("No stock locations yet");
+  assert.equal(await accents(), 1);
+  await checkLayouts("stock-locations-empty");
+  await page.rewriting((req, body) => (new URL(req.url).pathname.endsWith("/stock_locations")
+    ? { ...body, data: body.data.map((l) => ({ ...l, name: "x".repeat(200), city: "y".repeat(200) })) }
+    : null));
+  await page.goto(url);
+  await page.see("x".repeat(200));
+  await checkLayouts("stock-locations-long");
+  await page.rewriting(null);
+  await loadFails("/stock_locations", url, "Could not load stock locations. Retry to view them.");
+  await loadFails(`/stock_locations/${counter.id}`, `${url}?edit=${counter.id}`, "Could not load this stock location. Retry, or return to stock locations.");
+
+  step("delete stock location");
+  await api("DELETE", `/admin/delivery_methods/${method.id}`, staff);
+  await page.goto(`${url}?edit=${counter.id}`);
+  await refuse("DELETE", `/stock_locations/${counter.id}`, 500, "internal_error");
+  await page.click("Delete stock location");
+  await page.see("This removes the location and its stock levels. Move any stock you still hold first.");
+  await page.click("Delete stock location", "dialog[open]");
+  await page.see("Could not delete this stock location.");
+  await page.intercepting(null);
+  await page.click("Delete stock location");
+  await page.click("Delete stock location", "dialog[open]");
+  await page.see("Stock location deleted.");
+  await page.gone("Front Counter");
 }

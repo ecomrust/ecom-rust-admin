@@ -12,6 +12,7 @@ use crate::inventory::{invalid, saved, whole};
 use crate::locale::{items, t};
 use crate::product_form::is_price;
 use crate::products::{header_action, load_with, tenant};
+use crate::settings_locations::{self, Location};
 use crate::transfers::take_flag;
 use crate::ui::{
     Banner, Card, Checkbox, Choices, EmptyState, Fields, Header, LinkButton, Load, Select,
@@ -37,6 +38,8 @@ pub struct Method {
     pub estimated_transit_business_days_min: Option<i32>,
     pub estimated_transit_business_days_max: Option<i32>,
     pub storefront_visible: bool,
+    #[serde(default)]
+    pub stock_location_ids: Vec<String>,
     pub editable: bool,
 }
 
@@ -73,7 +76,14 @@ impl Method {
         self.editable && !self.digital() && permissions.can("write_delivery_methods")
     }
 
+    pub fn pickup(&self) -> bool {
+        self.fulfillment_type == "pickup"
+    }
+
     fn zone(&self) -> String {
+        if self.pickup() {
+            return t("options.none").into();
+        }
         match &self.delivery_zone {
             Some(zone) => zone.name.clone(),
             None => t("delivery.everywhere").into(),
@@ -238,6 +248,8 @@ const MAX: &str = "estimated_transit_business_days_max";
 #[derive(Clone, Copy)]
 pub struct MethodForm {
     pub name: RwSignal<String>,
+    pub delivery: RwSignal<&'static str>,
+    pub locations: RwSignal<Vec<String>>,
     pub zone: RwSignal<String>,
     pub kind: RwSignal<&'static str>,
     pub amount: RwSignal<String>,
@@ -261,6 +273,8 @@ impl MethodForm {
     pub fn new(method: Option<&Method>) -> Self {
         let form = Self {
             name: RwSignal::new(String::new()),
+            delivery: RwSignal::new("shipping"),
+            locations: RwSignal::new(Vec::new()),
             zone: RwSignal::new(String::new()),
             kind: RwSignal::new("flat_rate"),
             amount: RwSignal::new(String::new()),
@@ -279,6 +293,12 @@ impl MethodForm {
     fn fill(self, method: &Method) {
         let text = |days: Option<i32>| days.map(|d| d.to_string()).unwrap_or_default();
         self.name.try_set(method.name.clone());
+        self.delivery.try_set(if method.pickup() {
+            "pickup"
+        } else {
+            "shipping"
+        });
+        self.locations.try_set(method.stock_location_ids.clone());
         self.zone.try_set(
             method
                 .delivery_zone
@@ -317,6 +337,14 @@ impl MethodForm {
         {
             found.insert(MAX.into(), t("delivery.max_invalid").into());
         }
+        let delivery = self.delivery.get_untracked();
+        let locations = self.locations.get_untracked();
+        if delivery == "pickup" && !(1..=100).contains(&locations.len()) {
+            found.insert(
+                "stock_location_ids".into(),
+                t("delivery.locations_invalid").into(),
+            );
+        }
         if invalid(
             self.errors,
             self.error,
@@ -326,15 +354,19 @@ impl MethodForm {
             return None;
         }
         let zone = self.zone.get_untracked();
-        let body = json!({
+        let mut body = json!({
             "name": name,
-            "fulfillment_type": "shipping",
+            "fulfillment_type": delivery,
             "delivery_zone_id": optional(&zone),
             "calculator": { "kind": self.kind.get_untracked(), "amount": amount },
             "estimated_transit_business_days_min": min,
             "estimated_transit_business_days_max": max,
             "storefront_visible": self.visible.get_untracked(),
         });
+        if delivery == "pickup" {
+            body["delivery_zone_id"] = Value::Null;
+            body["stock_location_ids"] = json!(locations);
+        }
         Some(save_call("/delivery_methods", id, body))
     }
 
@@ -351,7 +383,15 @@ impl MethodForm {
                     self.errors,
                     self.error,
                     t("delivery.method_save_error"),
-                    &["name", "delivery_zone_id", "calculator", MIN, MAX],
+                    &[
+                        "name",
+                        "fulfillment_type",
+                        "stock_location_ids",
+                        "delivery_zone_id",
+                        "calculator",
+                        MIN,
+                        MAX,
+                    ],
                 );
                 None
             }
@@ -361,34 +401,47 @@ impl MethodForm {
     fn fields(
         self,
         zones: Vec<Zone>,
+        places: Option<Load<Vec<Location>>>,
+        store: String,
         currency: &str,
         busy: RwSignal<bool>,
     ) -> impl IntoView + use<> {
         let options: Vec<_> = zones.into_iter().map(|z| (z.id, z.name)).collect();
         let err = move |key: &'static str| error_for(self.errors, key);
         let amount = format!("{} ({currency})", t("delivery.amount"));
-        // shortcut: only shipping methods are offered, until the kernel accepts pickup methods.
+        let pickup = move || self.delivery.get() == "pickup";
+        let options = StoredValue::new(options);
+        let store = StoredValue::new(store);
         view! {
             <Banner message=self.error/>
             <Show when=move || self.name.with(String::is_empty) && self.amount.with(String::is_empty)>
                 <p class="eu-label">{t("delivery.method_help")}</p>
             </Show>
             <TextField id="method-name" label=t("delivery.method_name") value=self.name disabled=busy error=err("name")/>
-            <div class="pair">
-                <div class="eu-field">
-                    <span class="eu-label">{t("delivery.type")}</span>
-                    <p>{t("delivery.shipping")}</p>
-                </div>
-                <Select
-                    id="method-zone"
-                    label=t("delivery.zone_optional")
-                    value=self.zone
-                    options=options
-                    blank=t("delivery.everywhere")
-                    disabled=busy
-                    error=err("delivery_zone_id")
-                />
-            </div>
+            <Choices
+                name="method-type"
+                legend=t("delivery.type")
+                value=self.delivery
+                choices=vec![("shipping", t("delivery.shipping")), ("pickup", t("delivery.pickup"))]
+                disabled=busy
+                error=err("fulfillment_type")
+            />
+            <Show
+                when=pickup
+                fallback=move || view! {
+                    <Select
+                        id="method-zone"
+                        label=t("delivery.zone_optional")
+                        value=self.zone
+                        options=options.get_value()
+                        blank=t("delivery.everywhere")
+                        disabled=busy
+                        error=err("delivery_zone_id")
+                    />
+                }
+            >
+                {self.places(places, store, busy)}
+            </Show>
             <Choices
                 name="method-rate"
                 legend=t("delivery.rate")
@@ -404,6 +457,104 @@ impl MethodForm {
             <Checkbox legend=t("delivery.storefront") label=t("delivery.storefront_visible") value=self.visible disabled=busy/>
         }
     }
+
+    fn places(
+        self,
+        places: Option<Load<Vec<Location>>>,
+        store: StoredValue<String>,
+        busy: RwSignal<bool>,
+    ) -> AnyView {
+        let error = error_for(self.errors, "stock_location_ids");
+        let message = move || {
+            error.get().map(|message| {
+                view! {
+                    <p class="eu-field-error" id="method-locations-error" role="alert">{message}</p>
+                }
+            })
+        };
+        let Some(places) = places else {
+            return view! {
+                <p class="muted">{t("delivery.locations_hidden")}</p>
+                {message}
+            }
+            .into_any();
+        };
+        places
+            .view_as(
+                None,
+                t("locations.loading"),
+                t("locations.error"),
+                move |all: Vec<Location>| {
+                    let kept = self.locations.get_untracked();
+                    let offered: Vec<Location> = all
+                        .into_iter()
+                        .filter(|l| l.offers_pickup() || kept.contains(&l.id))
+                        .collect();
+                    if offered.is_empty() {
+                        let href = store.with_value(|s| store_href(s, settings_locations::PAGE));
+                        return view! {
+                            <EmptyState heading=t("delivery.no_locations") body=t("delivery.no_locations_body")>
+                                <a href=href>{t("locations.title")}</a>
+                            </EmptyState>
+                            {message}
+                        }
+                        .into_any();
+                    }
+                    let checks = offered
+                        .into_iter()
+                        .map(|l| {
+                            let label = if l.offers_pickup() {
+                                l.name
+                            } else {
+                                format!("{} ({})", l.name, t("delivery.location_closed"))
+                            };
+                            let id = StoredValue::new(l.id);
+                            view! {
+                                <label class="check">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || self.locations.with(|c| id.with_value(|id| c.contains(id)))
+                                        on:change=move |event| {
+                                            let id = id.get_value();
+                                            self.locations.update(|c| {
+                                                c.retain(|x| *x != id);
+                                                if event_target_checked(&event) {
+                                                    c.push(id);
+                                                }
+                                            });
+                                        }
+                                    />
+                                    <span>{label}</span>
+                                </label>
+                            }
+                        })
+                        .collect_view();
+                    view! {
+                        <fieldset
+                            class="plain"
+                            disabled=move || busy.get()
+                            aria-invalid=move || error.with(Option::is_some).then_some("true")
+                            aria-describedby=move || error.with(Option::is_some).then_some("method-locations-error")
+                        >
+                            <legend class="small">{t("delivery.locations")}</legend>
+                            <div class="checks">{checks}</div>
+                            {message}
+                        </fieldset>
+                    }
+                    .into_any()
+                },
+            )
+            .into_any()
+    }
+}
+
+/// The stock locations a pickup method can use, when the caller may read stock.
+fn pickup_places(api: StoreClient, readable: bool) -> Option<Load<Vec<Location>>> {
+    readable.then(|| {
+        load_with(api, |api| async move {
+            settings_locations::all_locations(&api).await
+        })
+    })
 }
 
 pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
@@ -422,7 +573,14 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
         ),
         (
             t("settings.shipping"),
-            vec![(Route::Delivery, PAGE, t("delivery.title"))],
+            vec![
+                (Route::Delivery, PAGE, t("delivery.title")),
+                (
+                    Route::StockLocations,
+                    settings_locations::PAGE,
+                    t("locations.title"),
+                ),
+            ],
         ),
         (
             t("settings.developer"),
@@ -547,6 +705,7 @@ struct Delivery {
     busy: RwSignal<bool>,
     notice: RwSignal<Option<String>>,
     writes_zones: bool,
+    reads_stock: bool,
 }
 
 impl Delivery {
@@ -719,6 +878,7 @@ impl Delivery {
                     Ok((currency, zones(&api).await?))
                 });
                 let form = MethodForm::new(None);
+                let places = pickup_places(self.api.get_value(), self.reads_stock);
                 view! {
                     <Card title=t("delivery.create_method")>
                         {setup.view_as(None, t("delivery.method_loading"), t("delivery.zones_error"), move |(currency, zones): (String, Vec<Zone>)| view! {
@@ -734,7 +894,7 @@ impl Delivery {
                                     });
                                 }
                             >
-                                {form.fields(zones, &currency, busy)}
+                                {form.fields(zones, places, self.store.get_value(), &currency, busy)}
                                 <div class="actions">
                                     {self.close_button()}
                                     <Button submit=true loading=busy>
@@ -784,6 +944,7 @@ pub fn delivery_page(ctx: RouteCtx) -> impl IntoView {
         busy: RwSignal::new(false),
         notice: RwSignal::new(deleted.then(|| t("delivery.method_deleted").into())),
         writes_zones,
+        reads_stock: tenant.permissions.can("read_stock"),
     };
     Effect::new(move |_| {
         if panel.with(Option::is_some) {
@@ -851,15 +1012,31 @@ pub fn delivery_page(ctx: RouteCtx) -> impl IntoView {
 
 /// The read-only values of a delivery method.
 pub fn method_details(method: &Method) -> impl IntoView + use<> {
+    details(method, &[])
+}
+
+fn details(method: &Method, places: &[Location]) -> impl IntoView + use<> {
     let row = |label: &'static str, value: AnyView| {
         view! { <div><dt class="eu-label">{label}</dt><dd class="num breakable">{value}</dd></div> }
     };
     let digital = method.digital();
+    let pickup = method.pickup();
+    let names: Vec<&str> = places
+        .iter()
+        .filter(|l| method.stock_location_ids.contains(&l.id))
+        .map(|l| l.name.as_str())
+        .collect();
+    let at = if names.is_empty() {
+        items(method.stock_location_ids.len())
+    } else {
+        names.join(", ")
+    };
     view! {
         {digital.then(|| view! { <p class="muted">{t("delivery.digital_note")}</p> })}
         <dl class="totals">
             {row(t("delivery.type"), type_label(&method.fulfillment_type).into_any())}
-            {(!digital).then(|| row(t("delivery.zone"), method.zone().into_any()))}
+            {(!digital && !pickup).then(|| row(t("delivery.zone"), method.zone().into_any()))}
+            {pickup.then(|| row(t("delivery.locations"), at.into_any()))}
             {row(t("delivery.rate"), method.rate())}
             {(!digital).then(|| row(t("delivery.transit"), method.transit().into_any()))}
             {(!digital).then(|| row(t("delivery.storefront"), method.visibility().into_any()))}
@@ -891,17 +1068,27 @@ pub fn method_page(ctx: RouteCtx) -> impl IntoView {
     let nav = StoredValue::new(ctx);
     let back = tenant.href(PAGE);
     let deleted = StoredValue::new(tenant.href(&format!("{PAGE}?deleted")));
+    let store = StoredValue::new(tenant.api.store_id().to_owned());
     view! {
         <div class="stack page">
             <a href=back class="back">{t("delivery.back")}</a>
             {detail.record_as(t("delivery.method_loading"), t("delivery.method_error"), move |(method, zones): (Method, Vec<Zone>)| {
+                let readable = permissions.can("read_stock");
+                let named = move |places: Option<Load<Vec<Location>>>, method: &Method| {
+                    let all = places
+                        .and_then(|p| p.state.with(|s| s.as_ref().and_then(|r| r.as_ref().ok().cloned())))
+                        .unwrap_or_default();
+                    details(method, &all)
+                };
                 if !method.can_edit(&permissions) {
+                    let places = pickup_places(api.get_value(), readable && method.pickup());
                     return view! {
                         <header class="page-header"><h1>{method.name.clone()}</h1></header>
-                        <Card title=t("delivery.method_record")>{method_details(&method)}</Card>
+                        <Card title=t("delivery.method_record")>{move || named(places, &method)}</Card>
                     }
                     .into_any();
                 }
+                let places = pickup_places(api.get_value(), readable);
                 let form = MethodForm::new(Some(&method));
                 let current = RwSignal::new(method.clone());
                 let busy = RwSignal::new(false);
@@ -972,12 +1159,12 @@ pub fn method_page(ctx: RouteCtx) -> impl IntoView {
                         <div class="editor">
                             <div class="stack">
                                 <Card title=t("delivery.method_record")>
-                                    {form.fields(zones, &method.calculator.currency, busy)}
+                                    {form.fields(zones, places, store.get_value(), &method.calculator.currency, busy)}
                                 </Card>
                             </div>
                             <div class="stack">
                                 <Card title=t("card.status")>
-                                    {move || current.with(method_details)}
+                                    {move || current.with(|m| named(places, m))}
                                     <div class="divider">
                                         <Button variant=ButtonVariant::Destructive disabled=busy loading=deleting on_click=Callback::new(move |_| confirm.set(true))>
                                             {t("delivery.delete_method")}
