@@ -180,6 +180,29 @@ fn navigation_follows_permission_keys() {
     let stock = navigation(&perms(&["read_stock"]));
     assert_eq!(stock[0].key, "inventory");
     assert_eq!(stock[0].children[0].path, "transfers");
+    assert_eq!(
+        keys(&[
+            "read_products",
+            "read_categories",
+            "read_orders",
+            "read_stock",
+            "read_customers",
+            "read_gift_cards",
+            "read_store_credits",
+            "read_promotions",
+            "read_settings",
+        ]),
+        [
+            "products",
+            "orders",
+            "inventory",
+            "customers",
+            "loyalty",
+            "promotions",
+            "settings",
+        ]
+    );
+    assert_eq!(keys(&["read_settings"]).last().copied(), Some("settings"));
 }
 
 fn fulfillment(status: &str, kind: &str) -> Value {

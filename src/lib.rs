@@ -10,6 +10,7 @@ pub mod orders;
 pub mod product_form;
 pub mod products;
 pub mod promotions;
+pub mod settings;
 pub mod settings_delivery;
 pub mod settings_imports;
 pub mod settings_locations;
@@ -43,7 +44,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::StoreCredits, loyalty::store_credits_page)
         .page(Route::Promotions, promotions::promotions_page)
         .page(Route::Promotion, promotions::promotion_page)
-        .page(Route::Settings, settings_delivery::settings_page)
+        .page(Route::Settings, settings::settings_page)
         .page(Route::StoreSettings, settings_store::store_page)
         .page(Route::PaymentMethods, settings_payments::payments_page)
         .page(Route::Taxes, settings_taxes::taxes_page)
