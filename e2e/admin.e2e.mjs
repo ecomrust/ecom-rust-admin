@@ -965,6 +965,8 @@ async function storeSettings({ store, base }) {
   assert.equal((await page.text()).includes("Payments"), false);
   await checkLayouts("settings-stock-only", { mobile: true });
   await page.rewriting(null);
+  await page.goto(`${base}/products`);
+  await page.see("Products");
 
   const restore = await shown();
   await api("PATCH", "/admin/store", staff, {
