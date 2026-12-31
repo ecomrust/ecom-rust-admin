@@ -561,6 +561,14 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let groups: Vec<_> = [
         (
+            t("settings.store"),
+            vec![(
+                Route::StoreSettings,
+                crate::settings_store::PAGE,
+                t("settings.store_entry"),
+            )],
+        ),
+        (
             t("settings.selling"),
             vec![
                 (

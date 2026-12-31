@@ -14,6 +14,7 @@ pub mod settings_delivery;
 pub mod settings_imports;
 pub mod settings_locations;
 pub mod settings_payments;
+pub mod settings_store;
 pub mod settings_taxes;
 pub mod settings_webhooks;
 pub mod transfers;
@@ -43,6 +44,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Promotions, promotions::promotions_page)
         .page(Route::Promotion, promotions::promotion_page)
         .page(Route::Settings, settings_delivery::settings_page)
+        .page(Route::StoreSettings, settings_store::store_page)
         .page(Route::PaymentMethods, settings_payments::payments_page)
         .page(Route::Taxes, settings_taxes::taxes_page)
         .page(Route::Delivery, settings_delivery::delivery_page)
