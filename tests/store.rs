@@ -103,12 +103,13 @@ fn saving_store_settings_sends_lock_version_and_market_return_window() {
             saved["name"] = json!("Renamed");
             saved["timezone"] = json!("Asia/Kolkata");
             saved["lock_version"] = json!(4);
+            saved["return_window_days"] = json!(null);
             saved
         });
-        fake.reply("PATCH /markets/m1", 200, market(json!(null)));
         let saved = block_on(form.submit(&api)).unwrap();
         assert_eq!(saved.store.lock_version, 4);
         assert_eq!(saved.market.return_window_days, None);
+        assert_eq!(fake.keys(), ["PATCH /store"]);
         assert_eq!(
             fake.bodies("PATCH /store"),
             [json!({
@@ -119,13 +120,48 @@ fn saving_store_settings_sends_lock_version_and_market_return_window() {
                 "support_email": "help@example.com",
                 "send_customer_emails": false,
                 "reservation_hold_minutes": 20,
+                "return_window_days": null,
                 "lock_version": 3
             })]
         );
+    });
+}
+
+#[test]
+fn blank_storefront_and_emails_are_sent_as_empty_strings() {
+    run(|fake, api| {
+        let form = StoreForm::new(&loaded());
+        form.storefront_url.set("  ".into());
+        form.sender_email.set("".into());
+        form.support_email.set(" ".into());
+        form.return_window.set("14".into());
+        let call = form.call().unwrap();
+        assert_eq!(call.path, "/store");
         assert_eq!(
-            fake.bodies("PATCH /markets/m1"),
-            [json!({ "return_window_days": null })]
+            call.body.unwrap(),
+            json!({
+                "name": "Fern Goods",
+                "timezone": "UTC",
+                "storefront_url": "",
+                "sender_email": "",
+                "support_email": "",
+                "send_customer_emails": true,
+                "reservation_hold_minutes": 10,
+                "return_window_days": 14,
+                "lock_version": 3
+            })
         );
+        assert!(fake.keys().is_empty());
+    });
+}
+
+#[test]
+fn uppercase_https_storefront_urls_are_accepted() {
+    Owner::new().with(|| {
+        let form = StoreForm::new(&loaded());
+        form.storefront_url.set("HTTPS://Shop.Example".into());
+        let call = form.call().unwrap();
+        assert_eq!(call.body.unwrap()["storefront_url"], "HTTPS://Shop.Example");
     });
 }
 

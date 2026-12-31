@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{self, Call, encode, optional};
+use crate::api::{self, Call};
 use crate::inventory::{invalid, saved, whole};
 use crate::locale::t;
 use crate::products::{load_with, tenant};
@@ -26,6 +26,7 @@ pub struct Store {
     pub send_customer_emails: bool,
     pub reservation_hold_minutes: i32,
     pub lock_version: i32,
+    pub return_window_days: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -122,7 +123,7 @@ impl StoreForm {
         }
     }
 
-    pub fn call(self) -> Option<(Call, Call)> {
+    pub fn call(self) -> Option<Call> {
         self.errors.set(Fields::new());
         self.error.set(None);
         let name = self.name.get_untracked().trim().to_owned();
@@ -139,13 +140,15 @@ impl StoreForm {
         if timezone.is_empty() {
             found.insert("timezone".into(), t("store.timezone_invalid").into());
         }
-        if let Some(url) = optional(&storefront)
-            && !(url.starts_with("http://") || url.starts_with("https://"))
-        {
-            found.insert(
-                "storefront_url".into(),
-                t("store.storefront_invalid").into(),
-            );
+        let storefront = storefront.trim();
+        if !storefront.is_empty() {
+            let scheme = storefront.to_ascii_lowercase();
+            if !(scheme.starts_with("http://") || scheme.starts_with("https://")) {
+                found.insert(
+                    "storefront_url".into(),
+                    t("store.storefront_invalid").into(),
+                );
+            }
         }
         let hold_minutes = whole(&hold).filter(|n| (1..=1440).contains(n));
         if hold_minutes.is_none() {
@@ -168,30 +171,25 @@ impl StoreForm {
         if invalid(self.errors, self.error, found, t("store.save_error")) {
             return None;
         }
-        let store = Call::new(
+        Some(Call::new(
             "PATCH",
             "/store",
             Some(json!({
                 "name": name,
                 "timezone": timezone,
-                "storefront_url": optional(&storefront),
-                "sender_email": optional(&sender),
-                "support_email": optional(&support),
+                "storefront_url": storefront,
+                "sender_email": sender.trim(),
+                "support_email": support.trim(),
                 "send_customer_emails": self.send_customer_emails.get_untracked(),
                 "reservation_hold_minutes": hold_minutes,
+                "return_window_days": window_days.flatten(),
                 "lock_version": self.lock_version.get_value(),
             })),
-        );
-        let market = Call::new(
-            "PATCH",
-            format!("/markets/{}", encode(&self.market_id.get_value())),
-            Some(json!({ "return_window_days": window_days.flatten() })),
-        );
-        Some((store, market))
+        ))
     }
 
     pub async fn submit(self, api: &StoreClient) -> Option<Loaded> {
-        let (store_call, market_call) = self.call()?;
+        let call = self.call()?;
         let shown = [
             "name",
             "timezone",
@@ -201,26 +199,25 @@ impl StoreForm {
             "reservation_hold_minutes",
             "return_window_days",
         ];
-        let store = match store_call.send::<Store>(api).await {
-            Ok(store) => store,
+        match call.send::<Store>(api).await {
+            Ok(store) => {
+                self.lock_version.try_set_value(store.lock_version);
+                Some(Loaded {
+                    market: Market {
+                        id: self.market_id.get_value(),
+                        is_default: true,
+                        return_window_days: store.return_window_days,
+                    },
+                    store,
+                })
+            }
             Err(err) => {
                 self.errors.try_set(shown_fields(&err));
                 self.error
                     .try_set(Some(store_error(&err, t("store.save_error"), &shown)));
-                return None;
+                None
             }
-        };
-        self.lock_version.try_set_value(store.lock_version);
-        let market = match market_call.send::<Market>(api).await {
-            Ok(market) => market,
-            Err(err) => {
-                self.errors.try_set(shown_fields(&err));
-                self.error
-                    .try_set(Some(store_error(&err, t("store.save_error"), &shown)));
-                return None;
-            }
-        };
-        Some(Loaded { store, market })
+        }
     }
 
     pub fn fields(self, busy: RwSignal<bool>) -> impl IntoView + use<> {

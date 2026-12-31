@@ -936,6 +936,34 @@ async function storeSettings({ store, base }) {
   assert.equal(markets.data.find((m) => m.is_default).return_window_days, null);
   await checkLayouts("store-settings-saved", { desktop: true });
 
+  await page.fill("#store-storefront", "HTTPS://Shop.Example");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+  await page.reload();
+  await until("uppercase url saved", async () => (await page.value("#store-storefront")) === "https://shop.example");
+  await checkLayouts("store-settings-https", { desktop: true, mobile: true });
+
+  await page.fill("#store-storefront", "");
+  await page.fill("#store-sender", "");
+  await page.fill("#store-support", "");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+  await page.reload();
+  await until("cleared storefront", async () => (await page.value("#store-storefront")) === "");
+  assert.equal(await page.value("#store-sender"), "");
+  assert.equal(await page.value("#store-support"), "");
+  const cleared = await shown();
+  assert.equal(cleared.storefront_url, null);
+  assert.equal(cleared.sender_email, null);
+  assert.equal(cleared.support_email, null);
+  await checkLayouts("store-settings-cleared", { desktop: true, mobile: true });
+
+  await page.fill("#store-storefront", "https://shop.example");
+  await page.fill("#store-sender", "hello@example.com");
+  await page.fill("#store-support", "help@example.com");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+
   const current = await shown();
   await api("PATCH", "/admin/store", staff, { name: "Fern Goods", lock_version: current.lock_version });
   await page.fill("#store-hold", "15");
