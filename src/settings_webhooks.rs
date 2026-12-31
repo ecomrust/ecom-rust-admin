@@ -648,6 +648,7 @@ pub fn webhook_page(ctx: RouteCtx) -> impl IntoView {
     let nav = StoredValue::new(ctx);
     view! {
         <div class="stack page">
+            <a href=tenant.href("settings") class="back">{t("settings.back")}</a>
             <a href=back class="back">{t("webhooks.back")}</a>
             {detail.record_as(t("webhooks.detail_loading"), t("webhooks.detail_error"), move |(timezone, endpoint): (String, Endpoint)| {
                 let cursor = RwSignal::new(None::<String>);

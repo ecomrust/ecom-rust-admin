@@ -1,6 +1,6 @@
-//! The settings index and the delivery zone and method screens.
+//! Delivery zone and method screens.
 
-use ecom_dashboard_core::{ClientError, Permissions, Route, RouteCtx, StoreClient, store_href};
+use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient, store_href};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, MoneyText, Table, TextField};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -19,7 +19,7 @@ use crate::ui::{
     error_for, field_errors, known_error, spawn_write,
 };
 
-const PAGE: &str = "settings/delivery";
+pub const PAGE: &str = "settings/delivery";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Zone {
@@ -557,78 +557,6 @@ fn pickup_places(api: StoreClient, readable: bool) -> Option<Load<Vec<Location>>
     })
 }
 
-pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
-    let tenant = tenant(&ctx);
-    let groups: Vec<_> = [
-        (
-            t("settings.selling"),
-            vec![
-                (
-                    Route::PaymentMethods,
-                    crate::settings_payments::PAGE,
-                    t("settings.payments"),
-                ),
-                (Route::Taxes, crate::settings_taxes::PAGE, t("taxes.title")),
-            ],
-        ),
-        (
-            t("settings.shipping"),
-            vec![
-                (Route::Delivery, PAGE, t("delivery.title")),
-                (
-                    Route::StockLocations,
-                    settings_locations::PAGE,
-                    t("locations.title"),
-                ),
-            ],
-        ),
-        (
-            t("settings.developer"),
-            vec![
-                (
-                    Route::Webhooks,
-                    crate::settings_webhooks::PAGE,
-                    t("webhooks.title"),
-                ),
-                (
-                    Route::Imports,
-                    crate::settings_imports::PAGE,
-                    t("imports.title"),
-                ),
-            ],
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(group, entries)| {
-        let links: Vec<_> = entries
-            .into_iter()
-            .filter(|(route, ..)| route.allowed(&tenant.permissions))
-            .map(|(_, path, label)| {
-                let href = tenant.href(path);
-                view! { <li><a href=href>{label}</a></li> }
-            })
-            .collect();
-        (!links.is_empty()).then(|| {
-            view! {
-                <Card title=group>
-                    <ul class="store-list">{links}</ul>
-                </Card>
-            }
-        })
-    })
-    .collect();
-    view! {
-        <div class="stack page">
-            <Header title=t("settings.title")/>
-            {if groups.is_empty() {
-                view! { <EmptyState heading=t("settings.empty") body=t("settings.empty_body")/> }.into_any()
-            } else {
-                groups.into_any()
-            }}
-        </div>
-    }
-}
-
 pub fn zone_rows(rows: Vec<Zone>, href: &dyn Fn(&str) -> String) -> impl IntoView + use<> {
     let body = rows
         .into_iter()
@@ -1078,6 +1006,7 @@ pub fn method_page(ctx: RouteCtx) -> impl IntoView {
     let store = StoredValue::new(tenant.api.store_id().to_owned());
     view! {
         <div class="stack page">
+            <a href=store.with_value(|s| store_href(s, "settings")) class="back">{t("settings.back")}</a>
             <a href=back class="back">{t("delivery.back")}</a>
             {detail.record_as(t("delivery.method_loading"), t("delivery.method_error"), move |(method, zones): (Method, Vec<Zone>)| {
                 let readable = permissions.can("read_stock");

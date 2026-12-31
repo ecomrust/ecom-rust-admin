@@ -31,6 +31,8 @@ Set `CHROME_BIN` to use another Chrome, and `E2E_SCREENSHOTS=<dir>` to save scre
 
 The Stripe payment method steps use the `stripe-mock` binary from the kernel's `ecom-test-support` crate. The test looks for it beside `ECOM_BIN`, or at `STRIPE_MOCK_BIN` when that is set. Without it those steps are skipped and the test says so.
 
+Staff edit store name, mail, hold minutes, and the return window from Settings → Store. A blank return window means unlimited returns.
+
 Staff import and export product and customer CSV from the product and customer lists, and from Settings → Imports and exports. The portal uploads the file and maps columns; the kernel parses the CSV.
 
 Order detail lists returns. Staff create a return from shipped items, then approve, receive, restock resellable units, refund, or cancel it there.

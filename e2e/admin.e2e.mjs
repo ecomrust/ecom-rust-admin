@@ -560,6 +560,7 @@ async function run() {
   await until("fulfillment canceled", () => page.eval(() => document.querySelector('section[aria-label="Fulfillment"]')?.innerText.includes("canceled")));
   assert.equal(await page.disabled("Fulfill items"), undefined);
 
+  await storeSettings({ store, base });
   await deliverySettings({ store, base });
   const shipped = await fulfillment({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
   await payments({ store, base, orders: shipped });
@@ -872,6 +873,142 @@ function as(permissions) {
   return page.rewriting((req, body) => (req.url.endsWith("/me") ? { ...body, permissions } : null));
 }
 
+async function storeSettings({ store, base }) {
+  const staff = await staffHeaders(store);
+  const url = `${base}/settings/store`;
+  const shown = async () => api("GET", "/admin/store", staff);
+
+  step("settings index and sidebar");
+  await page.goto(`${base}/products`);
+  const nav = await page.eval(() =>
+    [...document.querySelectorAll("nav a")].map((a) => a.innerText.trim()).filter(Boolean),
+  );
+  assert.deepEqual(nav.filter((label, i, all) => all.indexOf(label) === i), [
+    "Products",
+    "Categories",
+    "Options",
+    "Orders",
+    "Inventory",
+    "Transfers",
+    "Customers",
+    "Loyalty",
+    "Gift cards",
+    "Store credit",
+    "Promotions",
+    "Settings",
+  ]);
+  await page.click("Settings", "nav");
+  for (const text of ["Store", "Selling", "Payments", "Taxes", "Shipping", "Delivery", "Stock locations", "Developer", "Webhooks", "Imports and exports"]) {
+    await page.see(text);
+  }
+  await checkLayouts("settings-index", { desktop: true, mobile: true });
+  await page.click("Store", "main");
+  await page.see("Set your store name, time zone, and storefront address.");
+  await until("store name", async () => (await page.value("#store-name")) === "Fern Goods");
+  assert.equal(await accents(), 1);
+  await checkLayouts("store-settings", { desktop: true, mobile: true });
+
+  await page.fill("#store-hold", "0");
+  await page.fill("#store-return", "-1");
+  await page.click("Save store settings");
+  await page.see("Could not save store settings. Fix the highlighted fields and save again.");
+  await until("hold error", () => page.exists('#store-hold[aria-invalid="true"]'));
+  await checkLayouts("store-settings-error", { mobile: true });
+
+  await page.fill("#store-name", "Fern Goods");
+  await page.fill("#store-timezone", "UTC");
+  await page.fill("#store-storefront", "https://shop.example");
+  await page.fill("#store-sender", "hello@example.com");
+  await page.fill("#store-support", "help@example.com");
+  await page.fill("#store-hold", "12");
+  await page.fill("#store-return", "");
+  const emails = await page.eval(() => document.querySelector('input[type="checkbox"]')?.checked);
+  if (emails) await page.click("Send customer emails");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+  const saved = await shown();
+  assert.equal(saved.storefront_url, "https://shop.example");
+  assert.equal(saved.sender_email, "hello@example.com");
+  assert.equal(saved.support_email, "help@example.com");
+  assert.equal(saved.reservation_hold_minutes, 12);
+  assert.equal(saved.send_customer_emails, false);
+  const markets = await api("GET", "/admin/markets", staff);
+  assert.equal(markets.data.find((m) => m.is_default).return_window_days, null);
+  await checkLayouts("store-settings-saved", { desktop: true });
+
+  await page.fill("#store-storefront", "HTTPS://Shop.Example");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+  await page.reload();
+  await until("uppercase url saved", async () => (await page.value("#store-storefront")) === "https://shop.example");
+  await checkLayouts("store-settings-https", { desktop: true, mobile: true });
+
+  await page.fill("#store-storefront", "");
+  await page.fill("#store-sender", "");
+  await page.fill("#store-support", "");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+  await page.reload();
+  await until("cleared storefront", async () => (await page.value("#store-storefront")) === "");
+  assert.equal(await page.value("#store-sender"), "");
+  assert.equal(await page.value("#store-support"), "");
+  const cleared = await shown();
+  assert.equal(cleared.storefront_url, null);
+  assert.equal(cleared.sender_email, null);
+  assert.equal(cleared.support_email, null);
+  await checkLayouts("store-settings-cleared", { desktop: true, mobile: true });
+
+  await page.fill("#store-storefront", "https://shop.example");
+  await page.fill("#store-sender", "hello@example.com");
+  await page.fill("#store-support", "help@example.com");
+  await page.click("Save store settings");
+  await page.see("Store settings saved.");
+
+  const current = await shown();
+  await api("PATCH", "/admin/store", staff, { name: "Fern Goods", lock_version: current.lock_version });
+  await page.fill("#store-hold", "15");
+  await page.click("Save store settings");
+  await page.see("Someone else changed these settings. Reload the page and apply your change again.");
+  await checkLayouts("store-settings-stale", { desktop: true, mobile: true });
+
+  await page.goto(url);
+  await page.see("Save store settings");
+  await loadFails("/store", url, "Could not load store settings. Retry, or sign in again if your session expired.");
+  await page.see("Save store settings");
+  await checkLayouts("store-settings-load-error", { mobile: true });
+
+  await page.click("Back to settings");
+  await until("settings", async () => (await page.path()).endsWith("/settings"));
+
+  await as(["read_settings"]);
+  await page.goto(url);
+  await page.see("Fern Goods");
+  await page.settled();
+  assert.equal(await page.exists("#store-name"), false);
+  assert.equal((await page.text()).includes("Save store settings"), false);
+  await checkLayouts("store-settings-read-only");
+  await as(["read_stock"]);
+  await page.goto(`${base}/settings`);
+  await page.see("Stock locations");
+  assert.equal((await page.text()).includes("Payments"), false);
+  await checkLayouts("settings-stock-only", { mobile: true });
+  await page.rewriting(null);
+  await page.goto(`${base}/products`);
+  await page.see("Products");
+
+  const restore = await shown();
+  await api("PATCH", "/admin/store", staff, {
+    storefront_url: "https://shop.example",
+    sender_email: "hello@example.com",
+    support_email: "help@example.com",
+    send_customer_emails: true,
+    reservation_hold_minutes: 10,
+    lock_version: restore.lock_version,
+  });
+  const market = (await api("GET", "/admin/markets", staff)).data.find((m) => m.is_default);
+  await api("PATCH", `/admin/markets/${market.id}`, staff, { return_window_days: 30 });
+}
+
 async function deliverySettings({ store, base }) {
   const staff = await staffHeaders(store);
   const url = `${base}/settings/delivery`;
@@ -880,6 +1017,7 @@ async function deliverySettings({ store, base }) {
 
   step("delivery settings");
   await page.click("Settings", "nav");
+  await page.see("Store");
   await page.see("Shipping");
   await checkLayouts("settings");
   await page.click("Delivery", "main");
