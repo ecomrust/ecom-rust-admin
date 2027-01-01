@@ -271,6 +271,10 @@ fn plugin_table_uses_admin_table() {
     assert!(html.contains("Name"), "{html}");
     assert!(html.contains("Front"), "{html}");
     assert!(html.contains("/admin/s1/x/acme.desk/detail/r1"), "{html}");
+    assert!(
+        !include_str!("../src/plugin_ui.rs").contains("Box::leak"),
+        "plugin table labels must stay owned"
+    );
 }
 
 #[test]

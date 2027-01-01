@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ecom_dashboard_core::{ClientError, RouteCtx, StoreClient};
-use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table, TextField, format_money};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, TextField, format_money};
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 use serde::Deserialize;
@@ -552,7 +552,7 @@ fn path_value(body: &Value, path: &str) -> Value {
     current.clone()
 }
 
-/// Table body rendered with the admin table helper.
+/// Table body with owned column labels for this render.
 pub fn table_rows(table: &Value, body: &Value, row_href: Option<&str>) -> AnyView {
     let columns = table
         .get("columns")
@@ -572,16 +572,14 @@ pub fn table_rows(table: &Value, body: &Value, row_href: Option<&str>) -> AnyVie
             .unwrap_or(t("plugins.table_empty_body"));
         return view! { <p class="eu-empty">{empty.to_owned()}</p> }.into_any();
     }
-    // shortcut: ecom_ui Table takes &'static column labels, leak once per table render until Table accepts owned labels
-    let heads: Vec<&'static str> = columns
+    let heads: Vec<String> = columns
         .iter()
         .map(|column| {
-            let label = column
+            column
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_owned();
-            &*Box::leak(label.into_boxed_str())
+                .to_owned()
         })
         .collect();
     let body_rows = rows
@@ -610,7 +608,23 @@ pub fn table_rows(table: &Value, body: &Value, row_href: Option<&str>) -> AnyVie
             view! { <tr>{cells}</tr> }
         })
         .collect_view();
-    view! { <Table columns=heads>{body_rows}</Table> }.into_any()
+    // ecom_ui::Table takes &'static labels. Plugin labels stay owned for this render.
+    view! {
+        <div class="eu-table" tabindex="0">
+            <table>
+                <thead>
+                    <tr>
+                        {heads
+                            .into_iter()
+                            .map(|name| view! { <th scope="col">{name}</th> })
+                            .collect_view()}
+                    </tr>
+                </thead>
+                <tbody>{body_rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
 }
 
 /// Detail body rendered as card read rows.
