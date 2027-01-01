@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use ecom_dashboard_core::{Permissions, PluginNavChild, navigation, with_plugin_nav};
 use ecom_rust_admin::plugin_ui::{
     PluginUi, accept_bridge, bridge_has_secret, bridge_init, clamp_height, closes_port,
-    contributions_or_empty, declared_route, detail_rows, form_submit_body, generation_changed,
-    page_kind, panel_body, panel_view, parent_nav, settings_entries, table_rows,
+    contributions_or_empty, core_nav_path, declared_route, detail_rows, form_submit_body,
+    generation_changed, page_kind, panel_body, panel_view, parent_nav, settings_entries,
+    table_rows,
 };
 use ecom_rust_admin::settings::visible;
 use ecom_rust_admin::settings_plugins::declarative_form;
@@ -419,6 +420,8 @@ fn plugin_parent_nav_nests_under_categories() {
         }),
         "{categories:?}"
     );
+    assert_eq!(core_nav_path("categories"), Some("products/categories"));
+    assert_eq!(core_nav_path("missing"), None);
 }
 
 #[test]

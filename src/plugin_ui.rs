@@ -171,7 +171,8 @@ pub fn shell_plugin_nav(client: &AdminClient) -> Vec<PluginNavChild> {
     load_nav_ui(client, ui.clone());
     #[cfg(not(target_arch = "wasm32"))]
     let _ = client;
-    parent_nav(&ui.get())
+    // A tracked read redraws the store shell and restarts the open page.
+    parent_nav(&ui.get_untracked())
         .into_iter()
         .map(|child| PluginNavChild {
             parent: child.parent,
@@ -179,6 +180,24 @@ pub fn shell_plugin_nav(client: &AdminClient) -> Vec<PluginNavChild> {
             path: child.path,
         })
         .collect()
+}
+
+/// Core sidebar path for a plugin `parent` key. Unknown keys are omitted, matching the shell.
+pub fn core_nav_path(parent: &str) -> Option<&'static str> {
+    Some(match parent {
+        "products" => "products",
+        "categories" => "products/categories",
+        "options" => "products/options",
+        "orders" => "orders",
+        "inventory" => "inventory",
+        "transfers" => "transfers",
+        "customers" => "customers",
+        "gift_cards" => "loyalty/gift-cards",
+        "store_credits" => "loyalty/store-credits",
+        "promotions" => "promotions",
+        "settings" => "settings",
+        _ => return None,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -227,6 +246,80 @@ fn reload_nav_ui(client: AdminClient, ui: ArcRwSignal<PluginUi>) {
 }
 
 #[cfg(target_arch = "wasm32")]
+/// Draw parented plugin rows into the live sidebar without rebuilding the open page.
+#[cfg(target_arch = "wasm32")]
+fn paint_plugin_nav(ui: &PluginUi, store: &str) {
+    if store.is_empty() {
+        return;
+    }
+    let document = document();
+    let Some(nav) = document
+        .query_selector("nav[aria-label='Main']")
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    if let Ok(painted) = nav.query_selector_all("[data-plugin-nav]") {
+        let mut nodes = Vec::new();
+        for index in 0..painted.length() {
+            if let Some(node) = painted.item(index) {
+                nodes.push(node);
+            }
+        }
+        for node in nodes {
+            if let Some(parent) = node.parent_node() {
+                let _ = parent.remove_child(&node);
+            }
+        }
+    }
+    for child in parent_nav(ui) {
+        let Some(parent_path) = core_nav_path(&child.parent) else {
+            continue;
+        };
+        let parent_href = ecom_dashboard_core::store_href(store, parent_path);
+        let Ok(Some(parent_link)) = nav.query_selector(&format!("a[href='{parent_href}']")) else {
+            continue;
+        };
+        let Some(item) = parent_link.parent_element() else {
+            continue;
+        };
+        let list = match item.query_selector(":scope > ul").ok().flatten() {
+            Some(list) => list,
+            None => {
+                let Ok(list) = document.create_element("ul") else {
+                    continue;
+                };
+                let _ = item.append_child(&list);
+                list
+            }
+        };
+        let href = ecom_dashboard_core::store_href(store, &child.path);
+        if nav
+            .query_selector(&format!("a[href='{href}']"))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        let Ok(row) = document.create_element("li") else {
+            continue;
+        };
+        let _ = row.set_attribute("data-plugin-nav", "");
+        let Ok(link) = document.create_element("a") else {
+            continue;
+        };
+        let _ = link.set_attribute("class", "eu-sidebar-item");
+        let _ = link.set_attribute("href", &href);
+        let _ = link.set_attribute("title", &child.label);
+        link.set_text_content(Some(&child.label));
+        let _ = row.append_child(&link);
+        let _ = list.append_child(&row);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn fetch_nav_ui(client: AdminClient, ui: ArcRwSignal<PluginUi>, store: String) {
     let run = NAV_RUN.get() + 1;
     NAV_RUN.set(run);
@@ -234,7 +327,9 @@ fn fetch_nav_ui(client: AdminClient, ui: ArcRwSignal<PluginUi>, store: String) {
     leptos::task::spawn_local(async move {
         let loaded = contributions_or_empty(load(&api).await);
         if NAV_RUN.get() == run && ui.try_get_untracked().as_ref() != Some(&loaded) {
-            ui.try_set(loaded);
+            ui.try_set(loaded.clone());
+            let store = NAV_STORE.with(|known| known.borrow().clone());
+            paint_plugin_nav(&loaded, &store);
         }
     });
 }
