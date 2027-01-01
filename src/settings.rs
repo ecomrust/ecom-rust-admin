@@ -81,7 +81,57 @@ pub fn visible(
 
 pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
-    let groups: Vec<_> = visible(&tenant.permissions)
+    let ui = crate::products::load_with(tenant.api.clone(), |api| async move {
+        Ok(crate::plugin_ui::contributions_or_empty(
+            crate::plugin_ui::load(&api).await,
+        ))
+    });
+    let permissions = tenant.permissions.clone();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let refresh = ui;
+        window_event_listener(leptos::ev::focus, move |_| refresh.reload());
+        set_interval(move || ui.reload(), std::time::Duration::from_secs(5 * 60));
+    }
+    view! {
+        <div class="stack page">
+            <Header title=t("settings.title")/>
+            {ui.view_as(None, t("settings.loading"), t("settings.error"), move |loaded: crate::plugin_ui::PluginUi| {
+                settings_groups(&permissions, &tenant, loaded)
+            })}
+        </div>
+    }
+}
+
+fn settings_groups(
+    permissions: &ecom_dashboard_core::Permissions,
+    tenant: &ecom_dashboard_core::TenantCtx,
+    ui: crate::plugin_ui::PluginUi,
+) -> AnyView {
+    let mut groups = visible(permissions);
+    for entry in crate::plugin_ui::settings_entries(&ui) {
+        if let Some((_, links)) = groups.iter_mut().find(|(group, _)| *group == entry.group) {
+            if !links.iter().any(|(_, label)| *label == entry.label) {
+                links.push((
+                    Box::leak(entry.path.into_boxed_str()),
+                    Box::leak(entry.label.into_boxed_str()),
+                ));
+            }
+        } else {
+            groups.push((
+                Box::leak(entry.group.into_boxed_str()),
+                vec![(
+                    Box::leak(entry.path.into_boxed_str()),
+                    Box::leak(entry.label.into_boxed_str()),
+                )],
+            ));
+        }
+    }
+    if groups.is_empty() {
+        return view! { <EmptyState heading=t("settings.empty") body=t("settings.empty_body")/> }
+            .into_any();
+    }
+    groups
         .into_iter()
         .map(|(group, entries)| {
             let links = entries
@@ -97,15 +147,6 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
                 </Card>
             }
         })
-        .collect();
-    view! {
-        <div class="stack page">
-            <Header title=t("settings.title")/>
-            {if groups.is_empty() {
-                view! { <EmptyState heading=t("settings.empty") body=t("settings.empty_body")/> }.into_any()
-            } else {
-                groups.into_any()
-            }}
-        </div>
-    }
+        .collect_view()
+        .into_any()
 }

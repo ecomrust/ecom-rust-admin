@@ -7,6 +7,7 @@ pub mod inventory;
 pub mod locale;
 pub mod loyalty;
 pub mod orders;
+pub mod plugin_ui;
 pub mod product_form;
 pub mod products;
 pub mod promotions;
@@ -57,6 +58,7 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Imports, settings_imports::imports_page)
         .page(Route::Plugins, settings_plugins::plugins_page)
         .page(Route::Plugin, settings_plugins::plugin_page)
+        .page(Route::PluginPage, plugin_ui::plugin_page)
 }
 
 pub fn mount() {

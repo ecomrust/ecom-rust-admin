@@ -1230,5 +1230,21 @@
   "plugins.status.suspended": "Suspended",
   "plugins.status.unknown": "Unknown",
   "plugins.status.ok": "OK",
-  "plugins.status.failed": "Failed"
+  "plugins.status.failed": "Failed",
+  "plugins.unavailable": "This plugin is unavailable in this store.",
+  "plugins.panel_empty": "This plugin has nothing to show here yet.",
+  "plugins.panel_loading": "Loading plugin panel",
+  "plugins.panel_error": "Could not load this plugin panel. Retry to view it.",
+  "plugins.table_empty": "No {page} yet",
+  "plugins.page_loading": "Loading {page}",
+  "plugins.page_error": "Could not load {page}. Retry, or return to plugins.",
+  "plugins.form_help": "Enter the fields this plugin asks for.",
+  "plugins.save_page": "Save {page}",
+  "plugins.sandbox_missing": "Plugin screens need a sandbox origin. Ask the operator to set portals.sandbox_origin.",
+  "plugins.screen_loading": "Loading plugin screen",
+  "plugins.screen_timeout": "This plugin screen did not start. Retry plugin screen, or return to plugins.",
+  "plugins.screen_reload": "This plugin screen reloaded and lost its connection. Retry plugin screen.",
+  "plugins.screen_retry": "Retry plugin screen",
+  "settings.loading": "Loading settings",
+  "settings.error": "Could not load settings. Retry, or sign in again if your session expired."
 }

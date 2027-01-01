@@ -237,6 +237,7 @@ impl Editor {
                 <Banner message=self.notice tone="success"/>
                 <fieldset class="plain editor" disabled=move || self.busy.get()>
                     <div class="stack">
+                        {crate::plugin_ui::product_panels(self.api.get_value())}
                         <Card title=t("card.general")>
                             <TextField id="name" label=t("product.name") value=form.name required=true disabled=off error=err("name")/>
                             <Field id="description" label=t("product.description") error=description_error>

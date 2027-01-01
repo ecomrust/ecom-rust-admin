@@ -2,7 +2,7 @@
 // Usage: ECOM_BIN=/path/to/ecom node e2e/admin.e2e.mjs
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,8 +11,18 @@ import { startBrowser, startKernel, until } from "./harness.mjs";
 
 const bin = process.env.ECOM_BIN;
 if (!bin) {
-  console.log("skipped: set ECOM_BIN to an ecom kernel binary to run the browser test");
-  process.exit(0);
+  console.error("ECOM_BIN is unset");
+  process.exit(1);
+}
+if (!existsSync(bin)) {
+  console.error(`ECOM_BIN is missing: ${bin}`);
+  process.exit(1);
+}
+const deskArchive = "/agent/repos/ecom-rust/plugins/acme.desk/dist/acme.desk-1.0.0.ecompkg";
+const deskKey = "/agent/repos/ecom-rust/plugins/acme.desk/keys/acme-2026-01.pub";
+if (!existsSync(deskArchive)) {
+  console.error(`plugin archive is missing: ${deskArchive}`);
+  process.exit(1);
 }
 const dist = fileURLToPath(new URL("../dist", import.meta.url));
 if (!existsSync(join(dist, "index.html"))) {
@@ -573,6 +583,7 @@ async function run() {
   await loyalty({ store, base, shopper });
   await returnsFlow({ store, base, shopper });
   await csvImportExport({ store, base });
+  await pluginsFlow({ store, base });
 
   step("reload restore and sign out");
   await page.goto(orderUrl);
@@ -880,6 +891,9 @@ async function storeSettings({ store, base }) {
 
   step("settings index and sidebar");
   await page.goto(`${base}/products`);
+  await until("admin navigation", async () =>
+    (await page.eval(() => document.querySelectorAll("nav a").length)) > 0,
+  );
   const nav = await page.eval(() =>
     [...document.querySelectorAll("nav a")].map((a) => a.innerText.trim()).filter(Boolean),
   );
@@ -3641,5 +3655,121 @@ async function csvImportExport({ store, base }) {
   await page.see("Import CSV");
   await page.settled();
   await page.rewriting(null);
+}
+
+async function pluginsFlow({ store, base }) {
+  step("plugins");
+  kernel.cli("plugin", "install", deskArchive);
+  await until("plugin install visible", async () => {
+    const listed = await api("GET", "/admin/store_plugins", await staffHeaders(store));
+    return listed.data?.some((row) => row.plugin === "acme.desk");
+  }, 20000);
+
+  await page.goto(`${base}/settings`);
+  await page.see("Plugins");
+  await page.click("Plugins");
+  await page.see("Acme desk");
+  await page.see("acme.desk");
+  const listText = await page.text();
+  for (const banned of ["Install plugin", "Rollback", "Uninstall", "Purge"]) {
+    assert.equal(listText.includes(banned), false, banned);
+  }
+  await checkLayouts("plugins-list", { desktop: true, mobile: true });
+
+  await page.click("Acme desk");
+  await page.see("Grant this capability");
+  await page.see("Deny this capability");
+  const radios = await page.eval(() =>
+    [...document.querySelectorAll('input[type=radio]')].map((el) => el.checked),
+  );
+  assert.ok(radios.length >= 2 && radios.every((checked) => !checked));
+  const grants = await page.eval(() =>
+    [...document.querySelectorAll('input[type=radio][value=granted]')].length,
+  );
+  for (let i = 0; i < grants; i++) {
+    await page.eval((index) => {
+      const el = document.querySelectorAll('input[type=radio][value=granted]')[index];
+      el.click();
+    }, i);
+  }
+  await page.click("Save capability decisions");
+  await page.see("Capability decisions saved.");
+  await page.see("Enable plugin");
+  await page.click("Enable plugin");
+  await page.see("Plugin enabled.");
+  await checkLayouts("plugin-detail", { desktop: true, mobile: true });
+
+  await page.goto(`${base}/settings`);
+  await page.see("Desk");
+  await checkLayouts("plugins-settings", { desktop: true, mobile: true });
+
+  const staffForPanel = await staffHeaders(store);
+  const products = await api("GET", "/admin/products?limit=1", staffForPanel);
+  assert.ok(products.data?.[0]?.id, "a product for the plugin panel");
+  await page.goto(`${base}/products/${products.data[0].id}`);
+  await page.see("Desk");
+  await checkLayouts("plugin-panel", { desktop: true, mobile: true });
+
+  const staff = await staffHeaders(store);
+  const ui = await api("GET", "/admin/plugin_ui?locale=en", staff);
+  const desk = ui.plugins.find((plugin) => plugin.plugin === "acme.desk");
+  assert.ok(desk?.screens?.[0]?.url, "screen url");
+  await page.goto(`${base}/x/acme.desk/desk`);
+  await until("plugin frame", () => page.exists("iframe"));
+  const frame = await page.eval(() => {
+    const iframe = document.querySelector("iframe");
+    return {
+      title: iframe?.title,
+      sandbox: iframe?.getAttribute("sandbox"),
+      referrer: iframe?.getAttribute("referrerpolicy"),
+      allow: iframe?.getAttribute("allow"),
+      src: iframe?.src,
+      height: iframe?.getBoundingClientRect().height,
+    };
+  });
+  assert.equal(frame.sandbox, "allow-scripts allow-same-origin allow-forms");
+  assert.equal(frame.referrer, "no-referrer");
+  assert.equal(frame.allow, "");
+  assert.ok(frame.src.startsWith(new URL(desk.screens[0].url).origin));
+  assert.ok(frame.height >= 320, `loading height ${frame.height}`);
+  await page.eval(() => {
+    window.postMessage({ ecom: "ui", type: "resize", height: 9000, marker: "foreign-origin" }, "*");
+  });
+  await page.eval((origin) => {
+    const iframe = document.querySelector("iframe");
+    window.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({ ecom: "ui", type: "resize", height: 12000 }),
+      origin,
+      source: iframe.contentWindow,
+    }));
+  }, new URL(desk.screens[0].url).origin);
+  await until("resize clamp", async () => {
+    const height = await page.eval(() => document.querySelector("iframe")?.getBoundingClientRect().height);
+    return height === 10000;
+  });
+  await page.eval(() => {
+    const iframe = document.querySelector("iframe");
+    iframe.src = iframe.src;
+  });
+  await page.see("This plugin screen reloaded and lost its connection. Retry plugin screen.");
+  await checkLayouts("plugin-screen", { desktop: true, mobile: true });
+
+  await as(["read_plugins"]);
+  const stripe = (await api("GET", "/admin/store_plugins", staff)).data.find((row) =>
+    (row.name || "").toLowerCase().includes("stripe") || row.plugin.includes("stripe"),
+  );
+  if (stripe) {
+    await page.goto(`${base}/settings/plugins/${stripe.plugin}`);
+    await page.see("********").catch(async () => page.see("No secret is stored yet."));
+    assert.equal((await page.text()).includes("Save plugin settings"), false);
+    assert.equal((await page.text()).includes("Enable plugin"), false);
+  } else {
+    await page.goto(`${base}/settings/plugins/acme.desk`);
+    await page.see("Acme desk");
+    assert.equal((await page.text()).includes("Save capability decisions"), false);
+  }
+  await page.rewriting(null);
+  await page.goto(`${base}/settings/plugins`);
+  await page.see("Plugins");
 }
 

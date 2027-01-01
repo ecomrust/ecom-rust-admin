@@ -3,6 +3,10 @@ mod common;
 use std::collections::BTreeMap;
 
 use ecom_dashboard_core::Permissions;
+use ecom_rust_admin::plugin_ui::{
+    PluginUi, accept_bridge, clamp_height, contributions_or_empty, page_kind, panel_view,
+    parent_nav, settings_entries,
+};
 use ecom_rust_admin::settings::visible;
 use ecom_rust_admin::settings_plugins::{
     StorePlugin, approval_of, capability_body, capability_rows, detail_view, enable_allowed,
@@ -72,7 +76,10 @@ fn plugins_list_shows_status() {
     ] {
         assert!(html.contains(text), "{text} missing in {html}");
     }
-    assert_eq!(approval_of(&plugin("disabled", "pending_approval")), "requested");
+    assert_eq!(
+        approval_of(&plugin("disabled", "pending_approval")),
+        "requested"
+    );
 }
 
 #[test]
@@ -139,4 +146,121 @@ fn plugins_readonly_masks_secrets() {
     assert!(!html.contains("Save plugin settings"), "{html}");
     assert!(!html.contains("Enable plugin"), "{html}");
     assert!(!html.contains("Grant this capability"), "{html}");
+}
+
+fn ui(status: &str) -> PluginUi {
+    serde_json::from_value(json!({
+        "generation": 2,
+        "plugins": [{
+            "plugin": "acme.desk",
+            "name": "Acme desk",
+            "status": status,
+            "contributions": {
+                "navigation": [{
+                    "id": "desk.nav",
+                    "label": "Desk",
+                    "page": "desk.nav",
+                    "parent": "products"
+                }],
+                "panels": [{
+                    "id": "desk.panel",
+                    "label": "Desk",
+                    "slot": "product.form.main",
+                    "settings_group": "Developer",
+                    "route": "ping"
+                }],
+                "pages": [{
+                    "id": "list",
+                    "label": "Desk rows",
+                    "path": "",
+                    "table": { "columns": [{ "key": "name", "label": "Name" }] }
+                }]
+            },
+            "screens": [{
+                "id": "desk",
+                "url": "http://desk.sandbox.localhost:9/digest/desk/index.html",
+                "permission": "read_acme.desk"
+            }]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn plugin_ui_failed_load_keeps_shell() {
+    let empty = contributions_or_empty(Err(ecom_dashboard_core::ClientError::Network(
+        "offline".into(),
+    )));
+    assert!(empty.plugins.is_empty());
+    assert!(settings_entries(&empty).is_empty());
+}
+
+#[test]
+fn plugin_panel_renders() {
+    let plugin = &ui("enabled").plugins[0];
+    assert_eq!(panel_view(plugin, "product.form.main"), "Desk");
+    assert_eq!(
+        page_kind(&ui("enabled"), "acme.desk", "/admin/s1/x/acme.desk"),
+        "page"
+    );
+    let html =
+        Owner::new().with(|| ecom_rust_admin::plugin_ui::panel_view(plugin, "product.form.main"));
+    assert_eq!(html, "Desk");
+}
+
+#[test]
+fn plugin_unavailable_notice() {
+    let plugin = ui("suspended").plugins.remove(0);
+    assert_eq!(
+        panel_view(&plugin, "product.form.main"),
+        "This plugin is unavailable in this store."
+    );
+    assert_eq!(
+        page_kind(
+            &ui("needs_config"),
+            "acme.desk",
+            "/admin/s1/x/acme.desk/desk"
+        ),
+        "unavailable"
+    );
+}
+
+#[test]
+fn plugin_settings_group_on_index() {
+    let entries = settings_entries(&ui("enabled"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].group, "Developer");
+    assert_eq!(entries[0].label, "Desk");
+    assert_eq!(entries[0].path, "x/acme.desk/desk.panel");
+}
+
+#[test]
+fn plugin_parent_nav() {
+    let children = parent_nav(&ui("enabled"));
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].parent, "products");
+    assert_eq!(children[0].path, "x/acme.desk/desk.nav");
+    assert_eq!(children[0].label, "Desk");
+}
+
+#[test]
+fn plugin_bridge_rejects_other_origin() {
+    assert!(accept_bridge(
+        "http://desk.sandbox.localhost:9",
+        true,
+        "http://desk.sandbox.localhost:9"
+    ));
+    assert!(!accept_bridge(
+        "http://localhost:9",
+        true,
+        "http://desk.sandbox.localhost:9"
+    ));
+    assert!(!accept_bridge(
+        "http://desk.sandbox.localhost:9",
+        false,
+        "http://desk.sandbox.localhost:9"
+    ));
+    assert_eq!(clamp_height(12000.0, false), 10000);
+    assert_eq!(clamp_height(-4.0, false), 0);
+    assert_eq!(clamp_height(10.0, true), 320);
 }

@@ -62,6 +62,9 @@ async function startStripeMock(bin) {
 }
 
 export async function startKernel(bin, adminDir) {
+  if (!bin || !existsSync(bin)) {
+    throw new Error(bin ? `ECOM_BIN is missing: ${bin}` : "ECOM_BIN is unset");
+  }
   const stripe = await startStripeMock(bin);
   const dir = mkdtempSync(join(tmpdir(), "ecom-admin-e2e-"));
   const port = await freePort();
@@ -80,7 +83,14 @@ export async function startKernel(bin, adminDir) {
     ECOM_PLUGINS__DEV_HTTP_OVERRIDES: `api.stripe.com=${stripe?.origin ?? "http://127.0.0.1:9"}`,
     // Webhooks go to the test's own receiver on this machine.
     ECOM_WEBHOOKS__ALLOWED_INTERNAL_HOSTS: "127.0.0.1",
+    ECOM_PLUGINS__ALLOW_UNSIGNED: "false",
+    ECOM_PORTALS__SANDBOX_ORIGIN: `http://sandbox.localhost:${port}`,
+    ECOM_PLUGINS__CACHE_DIR: join(dir, "plugin-cache"),
   };
+  const deskKey = "/agent/repos/ecom-rust/plugins/acme.desk/keys/acme-2026-01.pub";
+  if (existsSync(deskKey)) {
+    env.ECOM_PLUGINS__TRUSTED_KEYS = `acme:acme-2026-01:${readFileSync(deskKey).toString("base64")}`;
+  }
   const cli = (...args) => {
     const run = spawnSync(resolve(bin), args, { cwd: dir, env, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`ecom ${args[0]} failed: ${run.stderr}`);

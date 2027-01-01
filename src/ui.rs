@@ -471,10 +471,10 @@ pub fn EmptyState(
 }
 
 #[component]
-pub fn Card(title: &'static str, children: Children) -> impl IntoView {
+pub fn Card(#[prop(into)] title: String, children: Children) -> impl IntoView {
     view! {
-        <section class="eu-card" aria-label=title>
-            <h2>{title}</h2>
+        <section class="eu-card" aria-label=title.clone()>
+            <h2>{title.clone()}</h2>
             {children()}
         </section>
     }

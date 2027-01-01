@@ -302,6 +302,7 @@ dependencies = [
  "ecom-ui",
  "futures-executor",
  "futures-util",
+ "js-sys",
  "leptos",
  "leptos_router",
  "serde",
