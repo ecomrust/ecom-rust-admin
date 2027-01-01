@@ -280,7 +280,7 @@ checksum = "669a445ee724c5c69b1b06fe0b63e70a1c84bc9bb7d9696cd4f4e3ec45050408"
 [[package]]
 name = "ecom-dashboard-core"
 version = "0.1.0"
-source = "git+https://github.com/ecomrust/ecom-rust?rev=beb095fcd0ce8562e7e955057b8d9f494ac29611#beb095fcd0ce8562e7e955057b8d9f494ac29611"
+source = "git+https://github.com/ecomrust/ecom-rust?rev=8e8884a28b27404ea77f98e51dddb46ab985bb76#8e8884a28b27404ea77f98e51dddb46ab985bb76"
 dependencies = [
  "ecom-ui",
  "futures-channel",
@@ -314,7 +314,7 @@ dependencies = [
 [[package]]
 name = "ecom-ui"
 version = "0.1.0"
-source = "git+https://github.com/ecomrust/ecom-rust?rev=beb095fcd0ce8562e7e955057b8d9f494ac29611#beb095fcd0ce8562e7e955057b8d9f494ac29611"
+source = "git+https://github.com/ecomrust/ecom-rust?rev=8e8884a28b27404ea77f98e51dddb46ab985bb76#8e8884a28b27404ea77f98e51dddb46ab985bb76"
 dependencies = [
  "leptos",
 ]

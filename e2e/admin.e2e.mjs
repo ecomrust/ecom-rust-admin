@@ -578,6 +578,7 @@ async function run() {
   await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
   await webhooks({ store, base });
   await customers({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  await b2b({ store, base });
   await digitalGoods({ store, base, shopper });
   await pickup({ store, base, shopper });
   await loyalty({ store, base, shopper });
@@ -899,12 +900,16 @@ async function storeSettings({ store, base }) {
   );
   assert.deepEqual(nav.filter((label, i, all) => all.indexOf(label) === i), [
     "Products",
+    "Catalogs",
+    "Price lists",
     "Categories",
     "Options",
     "Orders",
     "Inventory",
     "Transfers",
     "Customers",
+    "Customer groups",
+    "Companies",
     "Loyalty",
     "Gift cards",
     "Store credit",
@@ -3654,6 +3659,122 @@ async function csvImportExport({ store, base }) {
   await page.see("Import CSV");
   await page.settled();
   await page.rewriting(null);
+}
+
+async function b2b({ store, base }) {
+  step("b2b");
+  const staff = await staffHeaders(store);
+  const products = (await api("GET", "/admin/products", staff)).data;
+  const product = products.find((row) => row.name === "Stoneware Mug") || products[0];
+  assert.ok(product, "product for catalog");
+  const customers = (await api("GET", "/admin/customers", staff)).data;
+  const customer = customers[0];
+  assert.ok(customer, "customer for company");
+
+  await page.click("Customer groups", "nav");
+  await page.see("No customer groups yet");
+  await checkLayouts("customer-groups-empty", { desktop: true, mobile: true });
+  await page.click("Create customer group");
+  await page.fill("Group name", "Wholesale");
+  await page.click("Create customer group", "form");
+  await page.see("Wholesale");
+  await page.choose("#group-customer", customer.email);
+  await page.click("Add customer");
+  await page.see(customer.id);
+
+  await page.click("Companies", "nav");
+  await page.see("No companies yet");
+  await checkLayouts("companies-empty", { desktop: true, mobile: true });
+  await page.click("Create company");
+  await page.fill("Company name", "Acme");
+  await page.click("Require a PO number");
+  await page.click("Create company", "form");
+  await page.see("Acme");
+  await page.goto(`${base}/companies`);
+  await page.see("Required");
+  await page.click("Acme");
+  await page.choose("#company-customer", customer.email);
+  await page.choose("#company-role", "Buyer");
+  await page.click("Add member");
+  await page.see(customer.email);
+  await page.see("buyer");
+  await page.fill("Tax kind", "eu_vat");
+  await page.fill("Tax value", "DE123");
+  await page.click("Add tax identifier");
+  await page.see("DE123");
+  await page.fill("Certificate number", "RS-1");
+  await page.click("Add exemption certificate");
+  await page.see("RS-1");
+
+  await page.goto(`${base}/companies?new`);
+  await page.fill("Company name", "West");
+  await page.choose("#company-parent", "Acme");
+  await page.click("Create company", "form");
+  await page.see("West");
+  await page.see("division");
+
+  await page.click("Catalogs", "nav");
+  await page.see("No catalogs yet");
+  await checkLayouts("catalogs-empty", { desktop: true, mobile: true });
+  await page.click("Create catalog");
+  await page.fill("Catalog name", "Trade");
+  await page.click("Create catalog", "form");
+  await page.see("Open price list");
+  await page.choose("#catalog-product", "Stoneware Mug");
+  await page.click("Add product");
+  await page.see("Stoneware Mug");
+  const catalog = (await api("GET", "/admin/catalogs", staff)).data.find((row) => row.name === "Trade");
+  const shown = await api("GET", `/admin/catalogs/${catalog.id}/products?currency=USD`, staff);
+  const variant = shown.data[0].variants[0].variant_id;
+  await page.choose("#catalog-rule-variant", "Stoneware Mug");
+  await page.fill("Rule minimum quantity", "6");
+  await page.click("Save quantity rule");
+  await page.see("Quantity rule saved.");
+  const companies = (await api("GET", "/admin/companies", staff)).data;
+  const acme = companies.find((row) => row.name === "Acme");
+  await page.choose("#catalog-audience-kind", "Company");
+  await page.choose("#catalog-audience-id", "Acme");
+  await page.click("Assign catalog");
+  await page.see(acme.id);
+  await page.click("Activate catalog");
+  await page.see("active");
+
+  await page.click("Price lists", "nav");
+  await page.see("Trade");
+  await checkLayouts("price-lists", { desktop: true, mobile: true });
+  await page.click("Trade");
+  await page.see("Open catalog");
+  await page.choose("#price-list-product", "Stoneware Mug");
+  await page.click("Add product to price list");
+  await until("price list variant", async () => (await page.text()).includes(variant));
+  await page.choose("#price-list-variant", variant);
+  await page.fill("#price-list-qty", "1");
+  await page.fill("#price-list-amount", "9.00");
+  await page.click("Save quantity break");
+  await page.see("9.00");
+  await page.fill("#price-list-qty", "10");
+  await page.fill("#price-list-amount", "7.00");
+  await page.click("Save quantity break");
+  await page.see("7.00");
+  if ((await page.text()).includes("Activate price list")) {
+    await page.click("Activate price list");
+  }
+  await page.see("Status: active");
+  await checkLayouts("price-list-detail", { desktop: true, mobile: true });
+
+  await page.goto(`${base}/products/price-lists?new`);
+  await page.fill("Price list name", "Standalone");
+  await page.click("Create price list", "form");
+  await page.see("Standalone");
+  await page.choose("#price-list-product", "Stoneware Mug");
+  await page.click("Add product to price list");
+  await page.choose("#price-list-variant", variant);
+  await page.fill("#price-list-qty", "5");
+  await page.fill("#price-list-amount", "8.00");
+  await page.click("Save quantity break");
+  await page.see("8.00");
+  await page.click("Activate price list");
+  await page.see("Status: active");
 }
 
 async function pluginsFlow({ store, base }) {

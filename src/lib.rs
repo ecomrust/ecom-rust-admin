@@ -1,8 +1,11 @@
 pub mod api;
 pub mod auth;
+pub mod b2b;
 pub mod catalog;
+pub mod companies;
 pub mod customers;
 pub mod editor;
+pub mod groups;
 pub mod inventory;
 pub mod locale;
 pub mod loyalty;
@@ -41,6 +44,10 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Product, editor::editor_page)
         .page(Route::Categories, catalog::categories_page)
         .page(Route::Options, catalog::options_page)
+        .page(Route::Catalogs, b2b::catalogs_page)
+        .page(Route::Catalog, b2b::catalog_page)
+        .page(Route::PriceLists, b2b::price_lists_page)
+        .page(Route::PriceList, b2b::price_list_page)
         .page(Route::Orders, orders::orders_page)
         .page(Route::Order, orders::order_page)
         .page(Route::Inventory, inventory::inventory_page)
@@ -48,6 +55,10 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Transfer, transfers::transfer_page)
         .page(Route::Customers, customers::customers_page)
         .page(Route::Customer, customers::customer_page)
+        .page(Route::CustomerGroups, groups::groups_page)
+        .page(Route::CustomerGroup, groups::group_page)
+        .page(Route::Companies, companies::companies_page)
+        .page(Route::Company, companies::company_page)
         .page(Route::GiftCards, loyalty::gift_cards_page)
         .page(Route::StoreCredits, loyalty::store_credits_page)
         .page(Route::Promotions, promotions::promotions_page)
