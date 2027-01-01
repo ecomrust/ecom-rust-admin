@@ -44,7 +44,7 @@ fn locations_are_created_with_pickup() {
         );
 
         form.name.set("  Front   desk ".into());
-        form.kind.set("store");
+        form.kind.set("store".into());
         form.address[2].set("Austin".into());
         form.address[5].set("us".into());
         form.instructions.set("Ring the bell".into());

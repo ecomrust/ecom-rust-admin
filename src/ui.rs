@@ -176,34 +176,34 @@ impl<T: Send + Sync + 'static> Load<T> {
     pub fn view_as<V: IntoView + 'static>(
         self,
         columns: Option<usize>,
-        loading: &'static str,
-        error: &'static str,
+        loading: impl Into<String>,
+        error: impl Into<String>,
         view: impl Fn(T) -> V + Send + Sync + 'static,
     ) -> impl IntoView
     where
         T: Clone,
     {
-        self.render(columns, loading, error, false, view)
+        self.render(columns, loading.into(), error.into(), false, view)
     }
 
     /// Like [`Load::view_as`] for one record, showing not-found when it is missing.
     pub fn record_as<V: IntoView + 'static>(
         self,
-        loading: &'static str,
-        error: &'static str,
+        loading: impl Into<String>,
+        error: impl Into<String>,
         view: impl Fn(T) -> V + Send + Sync + 'static,
     ) -> impl IntoView
     where
         T: Clone,
     {
-        self.render(None, loading, error, true, view)
+        self.render(None, loading.into(), error.into(), true, view)
     }
 
     fn render<V: IntoView + 'static>(
         self,
         columns: Option<usize>,
-        loading: &'static str,
-        error: &'static str,
+        loading: String,
+        error: String,
         record: bool,
         view: impl Fn(T) -> V + Send + Sync + 'static,
     ) -> impl IntoView
@@ -223,8 +223,10 @@ impl<T: Send + Sync + 'static> Load<T> {
                     }
                     .into_any(),
                 };
+                let loading = loading.clone();
+                let label = loading.clone();
                 view! {
-                    <div class="stack tight" role="status" aria-busy="true" aria-label=loading>
+                    <div class="stack tight" role="status" aria-busy="true" aria-label=label>
                         <p class="eu-label">{loading}</p>
                         <div aria-hidden="true">{placeholder}</div>
                     </div>
@@ -235,10 +237,13 @@ impl<T: Send + Sync + 'static> Load<T> {
             Some(Err(err)) if record && matches!(err.status(), Some(400 | 404)) => {
                 view! { <p class="eu-empty">{t("common.not_found")}</p> }.into_any()
             }
-            Some(Err(_)) => view! {
-                <ErrorState message=error on_retry=Callback::new(move |()| self.reload())/>
+            Some(Err(_)) => {
+                let error = error.clone();
+                view! {
+                    <ErrorState message=error on_retry=Callback::new(move |()| self.reload())/>
+                }
+                .into_any()
             }
-            .into_any(),
             Some(Ok(value)) => view(value).into_any(),
         }
     }
@@ -275,23 +280,27 @@ pub fn Pager(cursor: RwSignal<Option<String>>, next: Option<String>) -> impl Int
 /// A labelled native select over `(value, label)` options.
 #[component]
 pub fn Select(
-    id: &'static str,
-    label: &'static str,
+    #[prop(into)] id: String,
+    #[prop(into)] label: String,
     value: RwSignal<String>,
     #[prop(into)] options: Signal<Vec<(String, String)>>,
-    blank: &'static str,
+    #[prop(into)] blank: String,
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(optional, into)] error: Signal<Option<String>>,
     #[prop(optional)] on_change: Option<Callback<()>>,
 ) -> impl IntoView {
+    let select_id = id.clone();
     view! {
         <Field id=id label=label error=error>
             <select
                 class="eu-input"
-                id=id
+                id=select_id.clone()
                 disabled=move || disabled.get()
                 aria-invalid=move || error.with(Option::is_some).then_some("true")
-                aria-describedby=move || error.with(Option::is_some).then(|| format!("{id}-error"))
+                aria-describedby={
+                    let select_id = select_id.clone();
+                    move || error.with(Option::is_some).then(|| format!("{select_id}-error"))
+                }
                 on:change=move |event| {
                     value.set(event_target_value(&event));
                     if let Some(on_change) = on_change {
@@ -322,33 +331,39 @@ pub fn Select(
 /// A labelled radio group over `(value, label)` choices.
 #[component]
 pub fn Choices(
-    name: &'static str,
-    legend: &'static str,
-    value: RwSignal<&'static str>,
-    choices: Vec<(&'static str, &'static str)>,
+    #[prop(into)] name: String,
+    #[prop(into)] legend: String,
+    value: RwSignal<String>,
+    choices: Vec<(String, String)>,
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(optional, into)] error: Signal<Option<String>>,
 ) -> impl IntoView {
+    let group = name.clone();
     view! {
         <fieldset
             class="plain"
             disabled=move || disabled.get()
             aria-invalid=move || error.with(Option::is_some).then_some("true")
-            aria-describedby=move || error.with(Option::is_some).then(|| format!("{name}-error"))
+            aria-describedby={
+                let group = group.clone();
+                move || error.with(Option::is_some).then(|| format!("{group}-error"))
+            }
         >
             <legend class="small">{legend}</legend>
             <div class="checks">
                 {choices
                     .into_iter()
                     .map(|(choice, label)| {
+                        let checked = choice.clone();
+                        let picked = choice.clone();
                         view! {
                             <label class="check">
                                 <input
                                     type="radio"
-                                    name=name
+                                    name=name.clone()
                                     value=choice
-                                    prop:checked=move || value.get() == choice
-                                    on:change=move |_| value.set(choice)
+                                    prop:checked=move || value.get() == checked
+                                    on:change=move |_| value.set(picked.clone())
                                 />
                                 <span>{label}</span>
                             </label>
@@ -356,16 +371,18 @@ pub fn Choices(
                     })
                     .collect_view()}
             </div>
-            {move || {
-                error
-                    .get()
-                    .map(|message| {
+            {{
+                let group = group.clone();
+                move || {
+                    let group = group.clone();
+                    error.get().map(|message| {
                         view! {
-                            <p class="eu-field-error" id=format!("{name}-error") role="alert">
+                            <p class="eu-field-error" id=format!("{group}-error") role="alert">
                                 {message}
                             </p>
                         }
                     })
+                }
             }}
         </fieldset>
     }
@@ -374,8 +391,8 @@ pub fn Choices(
 /// A single labelled checkbox inside a fieldset.
 #[component]
 pub fn Checkbox(
-    legend: &'static str,
-    label: &'static str,
+    #[prop(into)] legend: String,
+    #[prop(into)] label: String,
     value: RwSignal<bool>,
     #[prop(optional, into)] disabled: Signal<bool>,
 ) -> impl IntoView {
@@ -471,10 +488,10 @@ pub fn EmptyState(
 }
 
 #[component]
-pub fn Card(title: &'static str, children: Children) -> impl IntoView {
+pub fn Card(#[prop(into)] title: String, children: Children) -> impl IntoView {
     view! {
-        <section class="eu-card" aria-label=title>
-            <h2>{title}</h2>
+        <section class="eu-card" aria-label=title.clone()>
+            <h2>{title.clone()}</h2>
             {children()}
         </section>
     }

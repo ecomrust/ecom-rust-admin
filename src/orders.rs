@@ -3307,7 +3307,7 @@ impl Returns {
                             <p class="eu-label">{help}</p>
                             <TextField id="return-refund-amount" label=t("order.amount") value=amount disabled=self.busy error=error_for(form.errors, "amount")/>
                             {has_customer.then(|| view! {
-                                <Choices name="return-refund-method" legend=t("returns.method") value=method choices=vec![("original_payment", t("returns.original")), ("store_credit", t("returns.store_credit"))] disabled=self.busy/>
+                                <Choices name="return-refund-method" legend=t("returns.method") value=method choices=vec![("original_payment".into(), t("returns.original").into()), ("store_credit".into(), t("returns.store_credit").into())] disabled=self.busy/>
                             })}
                             <div class="actions">
                                 <Button variant=ButtonVariant::Outline disabled=self.busy on_click=Callback::new(move |_| self.panel.set(None))>{t("common.close_form")}</Button>
@@ -3502,7 +3502,7 @@ impl ReceiveReturn {
 #[derive(Clone, Copy)]
 pub struct RefundReturn {
     pub amount: RwSignal<String>,
-    pub method: RwSignal<&'static str>,
+    pub method: RwSignal<String>,
     errors: RwSignal<Fields>,
     error: RwSignal<Option<String>>,
 }
@@ -3511,7 +3511,7 @@ impl RefundReturn {
     pub fn new(record: &OrderReturn) -> Self {
         Self {
             amount: RwSignal::new(record.refundable_total.clone()),
-            method: RwSignal::new("original_payment"),
+            method: RwSignal::new("original_payment".into()),
             errors: RwSignal::new(Fields::new()),
             error: RwSignal::new(None),
         }

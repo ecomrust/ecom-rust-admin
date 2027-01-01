@@ -238,7 +238,7 @@ fn stock_changes_adjust_or_recount() {
             "On-hand stock cannot go below zero. Enter a smaller reduction."
         );
 
-        form.mode.set("recount");
+        form.mode.set("recount".into());
         form.amount.set("7".into());
         fake.reply("PATCH /stock_levels/s1", 200, level("s1", "v1"));
         assert!(block_on(form.submit(&api, "s1")).is_some());

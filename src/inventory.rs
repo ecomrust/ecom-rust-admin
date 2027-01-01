@@ -477,7 +477,7 @@ impl AddLevelForm {
 
 #[derive(Clone, Copy)]
 pub struct ChangeForm {
-    pub mode: RwSignal<&'static str>,
+    pub mode: RwSignal<String>,
     pub amount: RwSignal<String>,
     pub reason: RwSignal<String>,
     pub errors: RwSignal<Fields>,
@@ -487,7 +487,7 @@ pub struct ChangeForm {
 impl Default for ChangeForm {
     fn default() -> Self {
         Self {
-            mode: RwSignal::new("adjust"),
+            mode: RwSignal::new("adjust".into()),
             amount: RwSignal::new(String::new()),
             reason: RwSignal::new(String::new()),
             errors: RwSignal::new(Fields::new()),
@@ -555,7 +555,7 @@ impl ChangeForm {
                     &["adjustment", "count_on_hand", "reason"],
                 );
                 if err.code() == "negative_stock" {
-                    let field = if self.mode.try_get_untracked() == Some("recount") {
+                    let field = if self.mode.try_get_untracked().as_deref() == Some("recount") {
                         "count_on_hand"
                     } else {
                         "adjustment"
@@ -1109,7 +1109,7 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                                         name="stock-mode"
                                         legend=t("stock.mode")
                                         value=form.mode
-                                        choices=vec![("adjust", t("stock.mode_adjust")), ("recount", t("stock.mode_recount"))]
+                                        choices=vec![("adjust".into(), t("stock.mode_adjust").into()), ("recount".into(), t("stock.mode_recount").into())]
                                         disabled=busy
                                     />
                                     <TextField
@@ -1131,7 +1131,7 @@ fn level_page(ctx: RouteCtx, id: String, notice: RwSignal<Option<String>>) -> im
                                     </Show>
                                     <p class="eu-label num" aria-live="polite">
                                         {move || {
-                                            let next = form.amount.with(|a| preview(form.mode.get(), a, current));
+                                            let next = form.amount.with(|a| preview(&form.mode.get(), a, current));
                                             next.map(|n| t("stock.preview").replace("{from}", &current.to_string()).replace("{to}", &n.to_string()))
                                         }}
                                     </p>

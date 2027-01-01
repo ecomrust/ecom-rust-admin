@@ -7,6 +7,7 @@ pub mod inventory;
 pub mod locale;
 pub mod loyalty;
 pub mod orders;
+pub mod plugin_ui;
 pub mod product_form;
 pub mod products;
 pub mod promotions;
@@ -15,16 +16,23 @@ pub mod settings_delivery;
 pub mod settings_imports;
 pub mod settings_locations;
 pub mod settings_payments;
+pub mod settings_plugins;
 pub mod settings_store;
 pub mod settings_taxes;
 pub mod settings_webhooks;
 pub mod transfers;
 pub mod ui;
 
-use ecom_dashboard_core::{Dashboard, DashboardBuilder, Route};
+use ecom_dashboard_core::{AdminClient, Dashboard, DashboardBuilder, Route};
 
 pub fn dashboard() -> DashboardBuilder {
+    let client = AdminClient::browser();
     Dashboard::builder()
+        .client(client.clone())
+        .plugin_nav({
+            let client = client.clone();
+            move || plugin_ui::shell_plugin_nav(&client)
+        })
         .page(Route::Setup, auth::setup_page)
         .page(Route::Login, auth::login_page)
         .page(Route::StorePicker, auth::store_picker)
@@ -54,6 +62,9 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Webhooks, settings_webhooks::webhooks_page)
         .page(Route::Webhook, settings_webhooks::webhook_page)
         .page(Route::Imports, settings_imports::imports_page)
+        .page(Route::Plugins, settings_plugins::plugins_page)
+        .page(Route::Plugin, settings_plugins::plugin_page)
+        .page(Route::PluginPage, plugin_ui::plugin_page)
 }
 
 pub fn mount() {

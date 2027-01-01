@@ -1093,7 +1093,7 @@ impl Detail {
     }
 
     fn cancel_form(self) -> impl IntoView + use<> {
-        let outcome = RwSignal::new("");
+        let outcome = RwSignal::new(String::new());
         let reason = RwSignal::new(String::new());
         let errors = RwSignal::new(Fields::new());
         let error = RwSignal::new(None::<String>);
@@ -1103,7 +1103,7 @@ impl Detail {
         let on_confirm = Callback::new(move |()| {
             let (outcome, reason) = (outcome.get_untracked(), reason.get_untracked());
             self.run(Action::Cancel, move |api, id| async move {
-                match cancel(&api, &id, outcome, &reason).await {
+                match cancel(&api, &id, &outcome, &reason).await {
                     Ok(next) => Some(next),
                     Err(err) => {
                         fail(
@@ -1146,7 +1146,7 @@ impl Detail {
                     name="on-in-transit"
                     legend=t("transfer.outcome")
                     value=outcome
-                    choices=vec![("restock", t("transfer.restock")), ("write_off", t("transfer.write_off"))]
+                    choices=vec![("restock".into(), t("transfer.restock").into()), ("write_off".into(), t("transfer.write_off").into())]
                     disabled=working
                     error=error_for(errors, "on_in_transit")
                 />
@@ -1163,7 +1163,7 @@ impl Detail {
                     <ConfirmDialog
                         open=confirm
                         title=t("transfer.cancel")
-                        message=cancel_message(outcome.get())
+                        message=cancel_message(&outcome.get())
                         confirm_label=t("transfer.cancel")
                         dismiss_label=t("transfer.keep")
                         destructive=true
