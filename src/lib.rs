@@ -15,6 +15,7 @@ pub mod settings_delivery;
 pub mod settings_imports;
 pub mod settings_locations;
 pub mod settings_payments;
+pub mod settings_plugins;
 pub mod settings_store;
 pub mod settings_taxes;
 pub mod settings_webhooks;
@@ -54,6 +55,8 @@ pub fn dashboard() -> DashboardBuilder {
         .page(Route::Webhooks, settings_webhooks::webhooks_page)
         .page(Route::Webhook, settings_webhooks::webhook_page)
         .page(Route::Imports, settings_imports::imports_page)
+        .page(Route::Plugins, settings_plugins::plugins_page)
+        .page(Route::Plugin, settings_plugins::plugin_page)
 }
 
 pub fn mount() {

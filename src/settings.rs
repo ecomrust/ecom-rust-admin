@@ -59,6 +59,11 @@ pub fn visible(
                     crate::settings_imports::PAGE,
                     t("imports.title"),
                 ),
+                (
+                    Route::Plugins,
+                    crate::settings_plugins::PAGE,
+                    t("plugins.title"),
+                ),
             ],
         ),
     ]
