@@ -175,7 +175,7 @@ fn save_call(path: &str, id: Option<&str>, body: Value) -> Call {
 
 #[derive(Clone, Copy)]
 pub struct ModeForm {
-    pub mode: RwSignal<&'static str>,
+    pub mode: RwSignal<String>,
     pub error: RwSignal<Option<String>>,
 }
 
@@ -186,7 +186,7 @@ fn mode_of(inclusive: bool) -> &'static str {
 impl ModeForm {
     pub fn new(market: &Market) -> Self {
         Self {
-            mode: RwSignal::new(mode_of(market.tax_inclusive)),
+            mode: RwSignal::new(mode_of(market.tax_inclusive).to_owned()),
             error: RwSignal::new(None),
         }
     }
@@ -197,7 +197,7 @@ impl ModeForm {
         let call = save_call("/markets", Some(id), json!({ "tax_inclusive": inclusive }));
         match call.send::<Market>(api).await {
             Ok(market) => {
-                self.mode.try_set(mode_of(market.tax_inclusive));
+                self.mode.try_set(mode_of(market.tax_inclusive).to_owned());
                 Some(market)
             }
             Err(err) => {
@@ -870,7 +870,7 @@ impl Taxes {
                     name="tax-mode"
                     legend=t("taxes.mode_legend")
                     value=form.mode
-                    choices=vec![(EXCLUSIVE, t("taxes.exclusive")), (INCLUSIVE, t("taxes.inclusive"))]
+                    choices=vec![(EXCLUSIVE.into(), t("taxes.exclusive").into()), (INCLUSIVE.into(), t("taxes.inclusive").into())]
                     disabled=busy
                 />
                 <div class="actions">

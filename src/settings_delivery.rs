@@ -248,10 +248,10 @@ const MAX: &str = "estimated_transit_business_days_max";
 #[derive(Clone, Copy)]
 pub struct MethodForm {
     pub name: RwSignal<String>,
-    pub delivery: RwSignal<&'static str>,
+    pub delivery: RwSignal<String>,
     pub locations: RwSignal<Vec<String>>,
     pub zone: RwSignal<String>,
-    pub kind: RwSignal<&'static str>,
+    pub kind: RwSignal<String>,
     pub amount: RwSignal<String>,
     pub min: RwSignal<String>,
     pub max: RwSignal<String>,
@@ -273,10 +273,10 @@ impl MethodForm {
     pub fn new(method: Option<&Method>) -> Self {
         let form = Self {
             name: RwSignal::new(String::new()),
-            delivery: RwSignal::new("shipping"),
+            delivery: RwSignal::new("shipping".into()),
             locations: RwSignal::new(Vec::new()),
             zone: RwSignal::new(String::new()),
-            kind: RwSignal::new("flat_rate"),
+            kind: RwSignal::new("flat_rate".into()),
             amount: RwSignal::new(String::new()),
             min: RwSignal::new(String::new()),
             max: RwSignal::new(String::new()),
@@ -294,9 +294,9 @@ impl MethodForm {
         let text = |days: Option<i32>| days.map(|d| d.to_string()).unwrap_or_default();
         self.name.try_set(method.name.clone());
         self.delivery.try_set(if method.pickup() {
-            "pickup"
+            "pickup".into()
         } else {
-            "shipping"
+            "shipping".into()
         });
         self.locations.try_set(method.stock_location_ids.clone());
         self.zone.try_set(
@@ -307,9 +307,9 @@ impl MethodForm {
                 .unwrap_or_default(),
         );
         self.kind.try_set(if method.calculator.kind == "per_item" {
-            "per_item"
+            "per_item".into()
         } else {
-            "flat_rate"
+            "flat_rate".into()
         });
         self.amount
             .try_set(method.calculator.amount.clone().unwrap_or_default());
@@ -422,7 +422,7 @@ impl MethodForm {
                 name="method-type"
                 legend=t("delivery.type")
                 value=self.delivery
-                choices=vec![("shipping", t("delivery.shipping")), ("pickup", t("delivery.pickup"))]
+                choices=vec![("shipping".into(), t("delivery.shipping").into()), ("pickup".into(), t("delivery.pickup").into())]
                 disabled=busy
                 error=err("fulfillment_type")
             />
@@ -446,7 +446,7 @@ impl MethodForm {
                 name="method-rate"
                 legend=t("delivery.rate")
                 value=self.kind
-                choices=vec![("flat_rate", t("delivery.flat_rate")), ("per_item", t("delivery.per_item"))]
+                choices=vec![("flat_rate".into(), t("delivery.flat_rate").into()), ("per_item".into(), t("delivery.per_item").into())]
                 disabled=busy
             />
             <TextField id="method-amount" label=amount value=self.amount disabled=busy error=err("calculator")/>

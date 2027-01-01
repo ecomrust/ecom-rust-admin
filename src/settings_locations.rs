@@ -151,7 +151,7 @@ pub async fn delete(api: &StoreClient, id: &str) -> Result<(), String> {
 #[derive(Clone, Copy)]
 pub struct LocationForm {
     pub name: RwSignal<String>,
-    pub kind: RwSignal<&'static str>,
+    pub kind: RwSignal<String>,
     pub address: [RwSignal<String>; 6],
     pub active: RwSignal<bool>,
     pub pickup: RwSignal<bool>,
@@ -170,7 +170,8 @@ impl LocationForm {
             kind: RwSignal::new(
                 location
                     .and_then(|l| KINDS.into_iter().find(|k| *k == l.kind))
-                    .unwrap_or(KINDS[0]),
+                    .unwrap_or(KINDS[0])
+                    .to_owned(),
             ),
             address: match location {
                 Some(l) => l.address().map(|v| text(v.as_ref())),
@@ -351,9 +352,9 @@ impl LocationForm {
                 legend=t("locations.kind")
                 value=self.kind
                 choices=vec![
-                    (KINDS[0], t("locations.warehouse")),
-                    (KINDS[1], t("locations.store")),
-                    (KINDS[2], t("locations.fulfillment_center")),
+                    (KINDS[0].into(), t("locations.warehouse").into()),
+                    (KINDS[1].into(), t("locations.store").into()),
+                    (KINDS[2].into(), t("locations.fulfillment_center").into()),
                 ]
                 disabled=busy
                 error=err("kind")

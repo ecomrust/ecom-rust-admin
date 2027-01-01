@@ -78,7 +78,7 @@ fn tax_mode_writes_the_default_market() {
         assert_eq!(found.id, "m1");
         let form = ModeForm::new(&found);
         assert_eq!(form.mode.get_untracked(), "exclusive");
-        form.mode.set("inclusive");
+        form.mode.set("inclusive".into());
         fake.reply("PATCH /markets/m1", 200, market(true));
         assert!(block_on(form.submit(&api, "m1")).unwrap().tax_inclusive);
         assert_eq!(

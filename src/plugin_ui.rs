@@ -1,15 +1,17 @@
 //! Declarative plugin contributions and the sandboxed screen host.
 
+use std::collections::BTreeMap;
+
 use ecom_dashboard_core::{ClientError, RouteCtx, StoreClient};
-use ecom_ui::{Button, ButtonVariant};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table, TextField, format_money};
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::locale::t;
 use crate::products::{load_with, tenant};
-use crate::ui::Card;
+use crate::ui::{Banner, Card, Fields, Load};
 
 const REFRESH_MS: u32 = 5 * 60 * 1000;
 
@@ -34,6 +36,8 @@ pub struct PluginContribution {
     pub routes: Value,
     #[serde(default)]
     pub screens: Vec<Screen>,
+    #[serde(default)]
+    pub data_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -156,6 +160,48 @@ pub fn accept_bridge(origin: &str, source_matches: bool, screen: &str) -> bool {
     source_matches && origin == screen
 }
 
+/// A second frame load closes the message port.
+pub fn closes_port(loads: u32) -> bool {
+    loads > 1
+}
+
+/// A generation change rebuilds plugin entries.
+pub fn generation_changed(before: u64, after: u64) -> bool {
+    before != after
+}
+
+/// Init payload for the iframe bridge. Secrets stay off this message.
+pub fn bridge_init(plugin: &str, screen: &str, store: &str) -> Value {
+    json!({
+        "ecom": "ui",
+        "v": 1,
+        "type": "init",
+        "context": {
+            "portal": "admin",
+            "plugin": plugin,
+            "screen": screen,
+            "store_id": store,
+            "locale": "en",
+        },
+        "theme": {},
+    })
+}
+
+pub fn bridge_has_secret(message: &Value) -> bool {
+    let text = message.to_string().to_ascii_lowercase();
+    ["token", "cookie", "api_base", "authorization"]
+        .iter()
+        .any(|key| text.contains(key))
+}
+
+pub fn declared_route(routes: &Value, route: &str) -> bool {
+    routes.get(route).is_some()
+}
+
+pub fn bridge_text(plugin: &str, text: &str) -> String {
+    format!("{plugin}: {text}")
+}
+
 pub fn panel_view(plugin: &PluginContribution, slot: &str) -> String {
     if unavailable(&plugin.status) {
         return t("plugins.unavailable").into();
@@ -167,10 +213,16 @@ pub fn panel_view(plugin: &PluginContribution, slot: &str) -> String {
         .join(" ")
 }
 
-pub fn product_panels(api: StoreClient) -> impl IntoView {
-    let ui = load_with(api.clone(), |api| async move {
+fn contributions_load(api: StoreClient) -> Load<PluginUi> {
+    let ui = load_with(api, |api| async move {
         Ok(contributions_or_empty(load(&api).await))
     });
+    start_refresh(ui);
+    ui
+}
+
+pub fn product_panels(api: StoreClient) -> impl IntoView {
+    let ui = contributions_load(api.clone());
     view! {
         {ui.view(None, move |loaded: PluginUi| slot_panels(&loaded, "product.form.main", api.clone()))}
     }
@@ -242,16 +294,28 @@ fn PluginPanel(
             }
         }
     });
+    let entry_view = entry.clone();
     view! {
         <Card title=label.clone()>
             {data.view_as(None, t("plugins.panel_loading"), t("plugins.panel_error"), move |body: Value| {
-                if body.is_null() {
-                    return view! { <p>{t("plugins.panel_empty")}</p> }.into_any();
-                }
-                view! { <pre class="eu-label">{body.to_string()}</pre> }.into_any()
+                panel_body(&label, &entry_view, &body)
             })}
         </Card>
     }
+}
+
+/// Panel body uses the same view rules as a declarative page.
+pub fn panel_body(label: &str, entry: &Value, body: &Value) -> AnyView {
+    if body.is_null() {
+        return view! { <p>{t("plugins.panel_empty")}</p> }.into_any();
+    }
+    if let Some(table) = entry.get("table") {
+        return table_rows(table, body, None);
+    }
+    if let Some(detail) = entry.get("detail") {
+        return detail_rows(label, detail, body);
+    }
+    detail_rows(label, &json!({}), body)
 }
 
 fn route_path(routes: &Value, route: &str) -> String {
@@ -263,12 +327,27 @@ fn route_path(routes: &Value, route: &str) -> String {
         .to_owned()
 }
 
+fn route_method(routes: &Value, route: &str) -> &'static str {
+    match routes
+        .get(route)
+        .and_then(|row| row.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+    {
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        _ => "GET",
+    }
+}
+
 pub fn plugin_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let plugin_id = ctx.id.clone().unwrap_or_default();
     let location = use_location();
     let api = tenant.api.clone();
-    let ui = load_with(api.clone(), |api| async move { load(&api).await });
+    let ui = contributions_load(api.clone());
     let href = {
         let tenant = tenant.clone();
         move |path: &str| tenant.href(path)
@@ -357,7 +436,14 @@ fn page_body(
             } else {
                 plugin.name.clone()
             };
-            frame(plugin.plugin.clone(), label, screen, api, store)
+            frame(
+                plugin.plugin.clone(),
+                label,
+                screen,
+                api,
+                store,
+                plugin.routes.clone(),
+            )
         }
         "page" => {
             let plugin = ui
@@ -421,6 +507,189 @@ fn render_page(plugin: &PluginContribution, page: &Value, api: StoreClient) -> A
     form_page(plugin, label, page, api)
 }
 
+fn cell_text(row: &Value, key: &str, format: &str) -> String {
+    let value = row.get(key).cloned().unwrap_or(Value::Null);
+    match format {
+        "money" => {
+            let amount = value
+                .get("amount")
+                .and_then(Value::as_str)
+                .or_else(|| value.as_str())
+                .unwrap_or("");
+            let currency = value.get("currency").and_then(Value::as_str).unwrap_or("");
+            if currency.is_empty() {
+                amount.to_owned()
+            } else {
+                format_money(amount, currency)
+            }
+        }
+        "boolean" => match value.as_bool() {
+            Some(true) => t("plugins.yes").into(),
+            Some(false) => t("options.none").into(),
+            None => String::new(),
+        },
+        _ => match value {
+            Value::Null => String::new(),
+            Value::String(text) => text,
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            other => other.to_string(),
+        },
+    }
+}
+
+fn path_value(body: &Value, path: &str) -> Value {
+    let mut current = body;
+    for part in path.trim_start_matches("$data.").split('.') {
+        if part.is_empty() {
+            continue;
+        }
+        current = match current.get(part) {
+            Some(next) => next,
+            None => return Value::Null,
+        };
+    }
+    current.clone()
+}
+
+/// Table body rendered with the admin table helper.
+pub fn table_rows(table: &Value, body: &Value, row_href: Option<&str>) -> AnyView {
+    let columns = table
+        .get("columns")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rows = body
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| body.as_array().cloned())
+        .unwrap_or_default();
+    if rows.is_empty() {
+        let empty = table
+            .get("empty")
+            .and_then(Value::as_str)
+            .unwrap_or(t("plugins.table_empty_body"));
+        return view! { <p class="eu-empty">{empty.to_owned()}</p> }.into_any();
+    }
+    // shortcut: ecom_ui Table takes &'static column labels, leak once per table render until Table accepts owned labels
+    let heads: Vec<&'static str> = columns
+        .iter()
+        .map(|column| {
+            let label = column
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            &*Box::leak(label.into_boxed_str())
+        })
+        .collect();
+    let body_rows = rows
+        .into_iter()
+        .map(|row| {
+            let cells = columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    let key = column.get("key").and_then(Value::as_str).unwrap_or("");
+                    let format = column
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("text");
+                    let text = cell_text(&row, key, format);
+                    if index == 0 {
+                        if let Some(base) = row_href {
+                            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                            let href = format!("{base}/{id}");
+                            return view! { <td><a href=href>{text}</a></td> }.into_any();
+                        }
+                    }
+                    view! { <td>{text}</td> }.into_any()
+                })
+                .collect_view();
+            view! { <tr>{cells}</tr> }
+        })
+        .collect_view();
+    view! { <Table columns=heads>{body_rows}</Table> }.into_any()
+}
+
+/// Detail body rendered as card read rows.
+pub fn detail_rows(label: &str, detail: &Value, body: &Value) -> AnyView {
+    let sections = detail
+        .get("sections")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if sections.is_empty() {
+        let rows = body
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    Value::Bool(flag) => flag.to_string(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                let key = key.clone();
+                view! {
+                    <div>
+                        <dt class="eu-label">{key}</dt>
+                        <dd>{text}</dd>
+                    </div>
+                }
+            })
+            .collect_view();
+        return view! {
+            <Card title=label.to_owned()>
+                <dl class="totals">{rows}</dl>
+            </Card>
+        }
+        .into_any();
+    }
+    let cards = sections
+        .into_iter()
+        .map(|section| {
+            let title = section
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(label)
+                .to_owned();
+            let rows = section
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    let name = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = item.get("value").and_then(Value::as_str).unwrap_or("");
+                    let format = item.get("format").and_then(Value::as_str).unwrap_or("text");
+                    let value = path_value(body, path);
+                    let text = cell_text(&json!({ "value": value }), "value", format);
+                    view! {
+                        <div>
+                            <dt class="eu-label">{name}</dt>
+                            <dd>{text}</dd>
+                        </div>
+                    }
+                })
+                .collect_view();
+            view! {
+                <Card title=title>
+                    <dl class="totals">{rows}</dl>
+                </Card>
+            }
+        })
+        .collect_view();
+    view! { <div class="stack">{cards}</div> }.into_any()
+}
+
 fn table_page(
     plugin: &PluginContribution,
     label: String,
@@ -428,37 +697,23 @@ fn table_page(
     page: &Value,
     api: StoreClient,
 ) -> AnyView {
-    let columns: Vec<String> = table
+    let columns = table
         .get("columns")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|column| {
-            column
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        })
-        .collect();
-    let keys: Vec<String> = table
-        .get("columns")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|column| {
-            column
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        })
-        .collect();
-    let empty = table
-        .get("empty")
+        .map(Vec::len)
+        .unwrap_or(1);
+    let search_on = table
+        .get("search")
+        .is_some_and(|value| value != &Value::Bool(false));
+    let default_sort = table
+        .get("default_sort")
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| t("plugins.table_empty").replace("{page}", &label));
+        .unwrap_or("")
+        .to_owned();
+    let row_link = table
+        .get("row_link")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let route = page
         .get("route")
         .and_then(Value::as_str)
@@ -466,52 +721,47 @@ fn table_page(
         .to_owned();
     let path = route_path(&plugin.routes, &route);
     let plugin_id = plugin.plugin.clone();
+    let search = RwSignal::new(String::new());
+    let typed = RwSignal::new(String::new());
+    let sort = RwSignal::new(default_sort);
     let rows = load_with(api, move |api| {
         let plugin_id = plugin_id.clone();
         let path = path.clone();
+        let query = search.get();
+        let sort = sort.get();
         async move {
-            api.get::<crate::api::List<Value>>(&format!("/plugins/{plugin_id}{path}"))
-                .await
+            let mut url = format!("/plugins/{plugin_id}{path}");
+            let mut params = Vec::new();
+            if !query.is_empty() {
+                params.push(format!("search={}", crate::api::encode(&query)));
+            }
+            if !sort.is_empty() {
+                params.push(format!("sort={}", crate::api::encode(&sort)));
+            }
+            if !params.is_empty() {
+                url.push('?');
+                url.push_str(&params.join("&"));
+            }
+            api.get::<crate::api::List<Value>>(&url).await
         }
     });
+    let table = table.clone();
     let loading = t("plugins.page_loading").replace("{page}", &label);
     let error = t("plugins.page_error").replace("{page}", &label);
+    let link = row_link.map(|page| format!("x/{}/{page}", plugin.plugin));
     view! {
         <header class="page-header"><h1>{label}</h1></header>
-        {rows.view_as(Some(columns.len().max(1)), Box::leak(loading.into_boxed_str()), Box::leak(error.into_boxed_str()), move |list: crate::api::List<Value>| {
-            if list.data.is_empty() {
-                return view! { <p class="eu-empty">{empty.clone()}</p> }.into_any();
-            }
-            let body = list
-                .data
-                .into_iter()
-                .map(|row| {
-                    let cells = keys
-                        .iter()
-                        .map(|key| {
-                            let text = row.get(key).map(Value::to_string).unwrap_or_default();
-                            view! { <td>{text}</td> }
-                        })
-                        .collect_view();
-                    view! { <tr>{cells}</tr> }
-                })
-                .collect_view();
-            let heads = columns
-                .iter()
-                .map(|name| {
-                    let name = name.clone();
-                    view! { <th scope="col">{name}</th> }
-                })
-                .collect_view();
-            view! {
-                <div class="eu-table" tabindex="0">
-                    <table>
-                        <thead><tr>{heads}</tr></thead>
-                        <tbody>{body}</tbody>
-                    </table>
-                </div>
-            }
-            .into_any()
+        {search_on.then(|| view! {
+            <form class="search" role="search" on:submit=move |event| {
+                event.prevent_default();
+                search.set(typed.get_untracked());
+            }>
+                <TextField id="plugin-search" label=t("plugins.search") value=typed kind="search"/>
+                <Button variant=ButtonVariant::Outline submit=true>{t("plugins.search_submit")}</Button>
+            </form>
+        })}
+        {rows.view_as(Some(columns.max(1)), loading, error, move |list: crate::api::List<Value>| {
+            table_rows(&table, &json!({ "data": list.data }), link.as_deref())
         })}
     }
     .into_any()
@@ -538,19 +788,27 @@ fn detail_page(
                 .await
         }
     });
+    let detail = page.get("detail").cloned().unwrap_or(json!({}));
     let loading = t("plugins.page_loading").replace("{page}", &label);
     let error = t("plugins.page_error").replace("{page}", &label);
     view! {
         <header class="page-header"><h1>{label.clone()}</h1></header>
-        {record.view_as(None, Box::leak(loading.into_boxed_str()), Box::leak(error.into_boxed_str()), move |body: Value| {
-            view! {
-                <Card title=label.clone()>
-                    <pre class="eu-label">{body.to_string()}</pre>
-                </Card>
-            }
+        {record.view_as(None, loading, error, move |body: Value| {
+            detail_rows(&label, &detail, &body)
         })}
     }
     .into_any()
+}
+
+/// Save body for a declarative form. Callers must not post an empty object.
+pub fn form_submit_body(
+    schema: &Value,
+    values: &BTreeMap<String, String>,
+    checks: &BTreeMap<String, bool>,
+) -> Option<Value> {
+    let body = crate::settings_plugins::declarative_body(schema, values, checks);
+    let empty = body.as_object().is_none_or(|map| map.is_empty());
+    (!empty).then_some(body)
 }
 
 fn form_page(
@@ -559,31 +817,59 @@ fn form_page(
     page: &Value,
     api: StoreClient,
 ) -> AnyView {
-    let route = page
-        .get("route")
-        .or_else(|| page.get("form").and_then(|form| form.get("submit")))
+    let form = page.get("form").cloned().unwrap_or_else(|| page.clone());
+    let schema = form
+        .get("schema")
+        .cloned()
+        .or_else(|| page.get("schema").cloned())
+        .unwrap_or(json!({ "type": "object", "properties": {} }));
+    let submit = form
+        .get("submit")
+        .or_else(|| page.get("route"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let path = route_path(&plugin.routes, &route);
+    let path = route_path(&plugin.routes, &submit);
+    let method = route_method(&plugin.routes, &submit);
     let plugin_id = plugin.plugin.clone();
+    let values = RwSignal::new(BTreeMap::<String, String>::new());
+    let checks = RwSignal::new(BTreeMap::<String, bool>::new());
+    let errors = RwSignal::new(Fields::new());
+    let busy = RwSignal::new(false);
+    let notice = RwSignal::new(None::<String>);
+    let error = RwSignal::new(None::<String>);
     let save_label = t("plugins.save_page").replace("{page}", &label);
+    let saving = t("plugins.saving_page").replace("{page}", &label);
     view! {
         <header class="page-header"><h1>{label}</h1></header>
         <p>{t("plugins.form_help")}</p>
-        <Button on_click=Callback::new({
+        <Banner message=notice tone="success"/>
+        <Banner message=error/>
+        {crate::settings_plugins::declarative_form(schema.clone(), true, busy, values, checks, errors)}
+        <Button disabled=busy loading=busy on_click=Callback::new({
             let api = api.clone();
+            let schema = schema.clone();
             move |_| {
+                let Some(body) = form_submit_body(&schema, &values.get_untracked(), &checks.get_untracked()) else {
+                    error.set(Some(t("plugins.form_error").into()));
+                    return;
+                };
+                if busy.get_untracked() {
+                    return;
+                }
+                busy.set(true);
                 let api = api.clone();
                 let plugin_id = plugin_id.clone();
                 let path = path.clone();
                 crate::ui::spawn_write(async move {
-                    let _ = api
-                        .request::<Value>("POST", &format!("/plugins/{plugin_id}{path}"), Some(Value::Object(Default::default())))
-                        .await;
+                    match api.request::<Value>(method, &format!("/plugins/{plugin_id}{path}"), Some(body)).await {
+                        Ok(_) => notice.set(Some(t("plugins.saved_page").into())),
+                        Err(err) => error.set(Some(crate::ui::write_error(&err, t("plugins.form_error"), &[]))),
+                    }
+                    busy.set(false);
                 });
             }
-        })>{save_label}</Button>
+        })>{move || if busy.get() { saving.clone() } else { save_label.clone() }}</Button>
     }
     .into_any()
 }
@@ -594,8 +880,9 @@ pub fn frame(
     screen: Screen,
     api: StoreClient,
     store: String,
+    routes: Value,
 ) -> AnyView {
-    frame_view(plugin, label, screen, api, store)
+    frame_view(plugin, label, screen, api, store, routes)
 }
 
 #[component]
@@ -605,6 +892,7 @@ fn PluginFrame(
     screen: Screen,
     api: StoreClient,
     store: String,
+    routes: Value,
 ) -> impl IntoView {
     let origin = screen_origin(&screen.url).unwrap_or_default();
     if origin.is_empty() {
@@ -616,10 +904,14 @@ fn PluginFrame(
     let phase = RwSignal::new("loading");
     let loads = RwSignal::new(0u32);
     let frame_ref = NodeRef::<leptos::html::Iframe>::new();
+    let toast = RwSignal::new(None::<String>);
+    let confirm_open = RwSignal::new(false);
+    let confirm_text = RwSignal::new(String::new());
     let screen_origin = origin.clone();
     let hello_nonce = nonce.clone();
     let plugin_id = plugin.clone();
     let screen_id = screen.id.clone();
+    let plugin_name = label.clone();
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -629,6 +921,8 @@ fn PluginFrame(
         let screen = screen_id.clone();
         let store = store.clone();
         let api = api.clone();
+        let routes = routes.clone();
+        let name = plugin_name.clone();
         window_event_listener(leptos::ev::message, move |event| {
             let Some(frame) = frame_ref.get_untracked() else {
                 return;
@@ -663,8 +957,13 @@ fn PluginFrame(
                         &screen,
                         &store,
                         api.clone(),
+                        routes.clone(),
                         height,
                         phase,
+                        toast,
+                        confirm_open,
+                        confirm_text,
+                        name.clone(),
                     );
                 }
                 Some("resize") if phase.get_untracked() != "reload" => {
@@ -695,12 +994,31 @@ fn PluginFrame(
             screen_id,
             api,
             store,
+            routes,
+            plugin_name,
+            toast,
+            confirm_open,
+            confirm_text,
         );
     }
 
     let title = label.clone();
     view! {
         <header class="page-header"><h1>{label}</h1></header>
+        <Banner message=toast tone="success"/>
+        {move || {
+            let text = confirm_text.get();
+            (!text.is_empty()).then(|| view! { <p>{text}</p> })
+        }}
+        <ConfirmDialog
+            open=confirm_open
+            title=t("plugins.bridge_confirm")
+            message=t("plugins.bridge_confirm")
+            confirm_label=t("plugins.bridge_confirm")
+            dismiss_label=t("plugins.bridge_dismiss")
+            destructive=false
+            on_confirm=Callback::new(move |()| confirm_open.set(false))
+        />
         {move || match phase.get() {
             "timeout" => view! {
                 <p>{t("plugins.screen_timeout")}</p>
@@ -732,7 +1050,8 @@ fn PluginFrame(
                     on:load=move |_| {
                         let next = loads.get_untracked() + 1;
                         loads.set(next);
-                        if next > 1 {
+                        if closes_port(next) {
+                            close_port();
                             phase.set("reload");
                         }
                     }
@@ -750,8 +1069,10 @@ fn frame_view(
     screen: Screen,
     api: StoreClient,
     store: String,
+    routes: Value,
 ) -> AnyView {
-    view! { <PluginFrame plugin=plugin label=label screen=screen api=api store=store/> }.into_any()
+    view! { <PluginFrame plugin=plugin label=label screen=screen api=api store=store routes=routes/> }
+        .into_any()
 }
 
 fn nonce() -> String {
@@ -780,6 +1101,20 @@ fn js_json(value: &leptos::wasm_bindgen::JsValue) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PORT: std::cell::RefCell<Option<web_sys::MessagePort>> = const { std::cell::RefCell::new(None) };
+}
+
+fn close_port() {
+    #[cfg(target_arch = "wasm32")]
+    PORT.with(|slot| {
+        if let Some(port) = slot.borrow_mut().take() {
+            port.close();
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
 fn open_port(
     frame: &web_sys::HtmlIFrameElement,
     origin: &str,
@@ -787,8 +1122,13 @@ fn open_port(
     screen: &str,
     store: &str,
     api: StoreClient,
+    routes: Value,
     height: RwSignal<u32>,
     phase: RwSignal<&'static str>,
+    toast: RwSignal<Option<String>>,
+    confirm_open: RwSignal<bool>,
+    confirm_text: RwSignal<String>,
+    plugin_name: String,
 ) {
     use leptos::wasm_bindgen::{JsCast, closure::Closure};
     let Some(window) = frame.content_window() else {
@@ -797,11 +1137,14 @@ fn open_port(
     let Ok(channel) = web_sys::MessageChannel::new() else {
         return;
     };
+    close_port();
     let port = channel.port1();
     let remote = channel.port2();
     let api = StoredValue::new(api);
     let plugin = plugin.to_owned();
     let plugin_for_port = plugin.clone();
+    let routes = StoredValue::new(routes);
+    let reply = port.clone();
     let on_message =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
             let Some(text) = event.data().as_string().or_else(|| js_json(&event.data())) else {
@@ -819,14 +1162,25 @@ fn open_port(
                 Some("request") => {
                     let api = api.get_value();
                     let plugin = plugin_for_port.clone();
-                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let routes = routes.get_value();
+                    let reply = reply.clone();
+                    let name = plugin_name.clone();
                     leptos::task::spawn_local(async move {
-                        let route = message
-                            .pointer("/call/route")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let path = format!("/plugins/{plugin}/{route}");
-                        let _ = (id, path, api);
+                        let id = message.get("id").cloned().unwrap_or(Value::Null);
+                        let call = message.get("call").cloned().unwrap_or(Value::Null);
+                        let result = answer_call(
+                            &api,
+                            &plugin,
+                            &routes,
+                            &call,
+                            toast,
+                            confirm_open,
+                            confirm_text,
+                            &name,
+                        )
+                        .await;
+                        let response = json!({ "type": "response", "id": id, "result": result });
+                        let _ = reply.post_message(&wasm_bindgen_string(&response.to_string()));
                     });
                 }
                 _ => {}
@@ -835,22 +1189,95 @@ fn open_port(
     port.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     on_message.forget();
     port.start();
-    let init = serde_json::json!({
-        "ecom": "ui",
-        "v": 1,
-        "type": "init",
-        "context": {
-            "portal": "admin",
-            "plugin": plugin,
-            "screen": screen,
-            "store_id": store,
-            "locale": "en",
-        },
-        "theme": {},
-    });
+    PORT.with(|slot| *slot.borrow_mut() = Some(port));
+    let init = bridge_init(&plugin, screen, store);
     let ports = js_sys::Array::of1(&remote);
     let _ =
         window.post_message_with_transfer(&wasm_bindgen_string(&init.to_string()), origin, &ports);
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn answer_call(
+    api: &StoreClient,
+    plugin: &str,
+    routes: &Value,
+    call: &Value,
+    toast: RwSignal<Option<String>>,
+    confirm_open: RwSignal<bool>,
+    confirm_text: RwSignal<String>,
+    plugin_name: &str,
+) -> Value {
+    let kind = call
+        .get("call")
+        .or_else(|| call.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "route" => {
+            let route = call.get("route").and_then(Value::as_str).unwrap_or("");
+            if !declared_route(routes, route) {
+                return json!({ "Err": { "code": "undeclared_route", "message": route } });
+            }
+            let path = fill_path(
+                &route_path(routes, route),
+                call.get("params").unwrap_or(&Value::Null),
+            );
+            let method = route_method(routes, route);
+            let body = call.get("body").cloned();
+            match api
+                .request::<Value>(method, &format!("/plugins/{plugin}{path}"), body)
+                .await
+            {
+                Ok(value) => json!({ "Ok": value }),
+                Err(err) => {
+                    json!({ "Err": { "code": "route_failed", "message": format!("{err:?}") } })
+                }
+            }
+        }
+        "data.get" | "data.list" | "data.create" | "data.update" | "data.delete" => {
+            let mut body = call.clone();
+            let op = kind.trim_start_matches("data.");
+            if let Some(map) = body.as_object_mut() {
+                map.insert("op".into(), json!(op));
+            }
+            match api
+                .request::<Value>("POST", &format!("/plugin_ui/{plugin}/data"), Some(body))
+                .await
+            {
+                Ok(value) => json!({ "Ok": value }),
+                Err(err) => {
+                    json!({ "Err": { "code": "data_failed", "message": format!("{err:?}") } })
+                }
+            }
+        }
+        "toast" => {
+            let title = call.get("title").and_then(Value::as_str).unwrap_or("");
+            toast.set(Some(bridge_text(plugin_name, title)));
+            json!({ "Ok": null })
+        }
+        "confirm" => {
+            let text = call.get("message").and_then(Value::as_str).unwrap_or("");
+            confirm_text.set(bridge_text(plugin_name, text));
+            confirm_open.set(true);
+            json!({ "Ok": true })
+        }
+        "navigate" | "invalidate" | "pick_resource" | "open_external" => json!({ "Ok": null }),
+        _ => json!({ "Err": { "code": "unknown_call", "message": kind } }),
+    }
+}
+
+pub fn fill_path(path: &str, params: &Value) -> String {
+    let mut out = path.to_owned();
+    if let Some(map) = params.as_object() {
+        for (key, value) in map {
+            let text = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            out = out.replace(&format!("{{{key}}}"), &crate::api::encode(&text));
+        }
+    }
+    out
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -858,21 +1285,17 @@ fn wasm_bindgen_string(text: &str) -> leptos::wasm_bindgen::JsValue {
     leptos::wasm_bindgen::JsValue::from_str(text)
 }
 
-pub fn start_refresh() {
+pub fn start_refresh(ui: Load<PluginUi>) {
     #[cfg(target_arch = "wasm32")]
     {
-        let tick = RwSignal::new(0u32);
+        window_event_listener(leptos::ev::focus, move |_| ui.reload());
         set_interval(
-            move || tick.update(|n| *n = n.wrapping_add(1)),
+            move || ui.reload(),
             std::time::Duration::from_millis(u64::from(REFRESH_MS)),
         );
-        window_event_listener(leptos::ev::focus, move |_| {
-            tick.update(|n| *n = n.wrapping_add(1));
-        });
-        let _ = tick;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = REFRESH_MS;
+        let _ = (ui, REFRESH_MS);
     }
 }

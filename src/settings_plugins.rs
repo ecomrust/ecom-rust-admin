@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecom_dashboard_core::{ClientError, Permissions, RouteCtx, StoreClient};
-use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table};
+use ecom_ui::{Button, ButtonVariant, ConfirmDialog, Table, TextField};
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -12,8 +12,8 @@ use crate::api::{Call, List, encode};
 use crate::locale::t;
 use crate::products::{load_with, tenant};
 use crate::ui::{
-    Banner, Card, Copyable, EmptyState, Field, Fields, Header, Load, error_for, known_error,
-    spawn_write,
+    Banner, Card, Checkbox, Choices, Copyable, EmptyState, Field, Fields, Header, Load, Select,
+    error_for, known_error, spawn_write,
 };
 
 pub const PAGE: &str = "settings/plugins";
@@ -126,10 +126,7 @@ fn badge(status: &str) -> impl IntoView + use<> {
     view! { <span class="eu-badge" data-tone=success.then_some("success")>{status_key(status)}</span> }
 }
 
-pub fn plugin_rows(
-    rows: Vec<StorePlugin>,
-    href: &dyn Fn(&str) -> String,
-) -> impl IntoView + use<> {
+pub fn plugin_rows(rows: Vec<StorePlugin>, href: &dyn Fn(&str) -> String) -> impl IntoView + use<> {
     let body = rows
         .into_iter()
         .map(|row| {
@@ -247,7 +244,9 @@ pub fn decisions_ready(plugin: &StorePlugin, choices: &BTreeMap<String, String>)
         .filter(|row| row.status == "requested")
         .all(|row| {
             matches!(
-                choices.get(&format!("{}:{}", row.kind, row.value)).map(String::as_str),
+                choices
+                    .get(&format!("{}:{}", row.kind, row.value))
+                    .map(String::as_str),
                 Some("granted" | "denied")
             )
         })
@@ -289,6 +288,7 @@ struct SchemaField {
 #[derive(Clone)]
 enum FieldKind {
     Text(&'static str),
+    Decimal,
     Textarea,
     Select(Vec<(String, String)>),
     Radio(Vec<(String, String)>),
@@ -321,7 +321,12 @@ fn schema_fields(plugin: &StorePlugin) -> Vec<SchemaField> {
         .filter(|(key, _)| !internal.contains(key))
         .map(|(key, spec)| {
             let secret = secrets.contains(&key);
-            field_from_schema(key.clone(), spec, !required.contains(&key) && !secret, secret)
+            field_from_schema(
+                key.clone(),
+                spec,
+                !required.contains(&key) && !secret,
+                secret,
+            )
         })
         .collect();
     fields.sort_by(|a, b| {
@@ -364,10 +369,13 @@ fn field_from_schema(key: String, spec: Value, optional: bool, secret: bool) -> 
         .get("description")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let format = spec.get("format").and_then(Value::as_str);
     let kind = if secret {
         FieldKind::Text("password")
     } else if spec.get("x-ecom-resource").is_some() {
         FieldKind::Text("text")
+    } else if matches!(format, Some("decimal" | "money")) {
+        FieldKind::Decimal
     } else if let Some(values) = enum_values(&spec) {
         if spec.get("x-ecom-widget").and_then(Value::as_str) == Some("radio") {
             FieldKind::Radio(values)
@@ -390,11 +398,12 @@ fn field_from_schema(key: String, spec: Value, optional: bool, secret: bool) -> 
             ),
             "string" => {
                 let max = spec.get("maxLength").and_then(Value::as_u64).unwrap_or(0);
-                if max > 200 || spec.get("x-ecom-widget").and_then(Value::as_str) == Some("textarea")
+                if max > 200
+                    || spec.get("x-ecom-widget").and_then(Value::as_str) == Some("textarea")
                 {
                     FieldKind::Textarea
                 } else {
-                    FieldKind::Text(match spec.get("format").and_then(Value::as_str) {
+                    FieldKind::Text(match format {
                         Some("date") => "date",
                         Some("date-time") => "datetime-local",
                         Some("email") => "email",
@@ -431,10 +440,7 @@ fn enum_values(spec: &Map<String, Value>) -> Option<Vec<(String, String)>> {
         .iter()
         .filter_map(|item| {
             let value = item.get("const")?.as_str()?;
-            let label = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(value);
+            let label = item.get("title").and_then(Value::as_str).unwrap_or(value);
             Some((value.to_owned(), label.to_owned()))
         })
         .collect();
@@ -486,8 +492,12 @@ fn write_field(
                 if !value.trim().is_empty() {
                     secrets.insert(field.key.clone(), json!(value));
                 }
+            } else if matches!(field.kind, FieldKind::Decimal) {
+                if !value.is_empty() || !field.optional {
+                    config.insert(field.key.clone(), json!(value));
+                }
             } else if matches!(field.kind, FieldKind::Text("number")) {
-                if let Ok(number) = value.parse::<f64>() {
+                if let Ok(number) = value.parse::<i64>() {
                     config.insert(field.key.clone(), json!(number));
                 } else if !value.is_empty() {
                     config.insert(field.key.clone(), json!(value));
@@ -542,31 +552,32 @@ fn schema_widget(
 ) -> AnyView {
     let key = field.key.clone();
     let current = stored.get(&field.key).cloned().unwrap_or(Value::Null);
+    let off = Signal::derive(move || busy.get() || !writable);
     if field.secret {
         let masked = current.as_str() == Some("********");
         values.update(|map| {
             map.entry(key.clone()).or_default();
         });
+        let input = field_signal(values, &key);
+        let key_input = key.clone();
         return view! {
-            <div class="stack tight">
+            <div class="stack tight" on:input=move |event| {
+                let next = event_target_value(&event);
+                values.update(|map| {
+                    map.insert(key_input.clone(), next);
+                });
+            }>
                 {if writable {
-                    let key = key.clone();
                     view! {
-                        <Field id=format!("plugin-{key}") label=field.label.clone() error=error_for(errors, key.clone())>
-                            <input
-                                class="eu-input"
-                                id=format!("plugin-{key}")
-                                type="password"
-                                autocomplete="new-password"
-                                disabled=move || busy.get()
-                                on:input=move |event| {
-                                    let next = event_target_value(&event);
-                                    values.update(|map| {
-                                        map.insert(key.clone(), next);
-                                    });
-                                }
-                            />
-                        </Field>
+                        <TextField
+                            id=format!("plugin-{key}")
+                            label=field.label.clone()
+                            value=input
+                            kind="password"
+                            autocomplete="new-password"
+                            disabled=busy
+                            error=error_for(errors, key.clone())
+                        />
                     }
                     .into_any()
                 } else {
@@ -581,33 +592,83 @@ fn schema_widget(
     match field.kind {
         FieldKind::Check => {
             checks.update(|map| {
-                map.entry(key.clone()).or_insert(current.as_bool().unwrap_or(false));
+                map.entry(key.clone())
+                    .or_insert(current.as_bool().unwrap_or(false));
             });
+            let flag = RwSignal::new(checks.with_untracked(|map| map.get(&key).copied().unwrap_or(false)));
             let key_change = key.clone();
             view! {
-                <fieldset class="plain" disabled=move || busy.get() || !writable>
-                    <legend class="small">{field.label.clone()}</legend>
-                    <div class="checks">
-                        <label class="check">
-                            <input
-                                type="checkbox"
-                                prop:checked=move || checks.with(|map| map.get(&key).copied().unwrap_or(false))
-                                on:change=move |event| {
-                                    let on = event_target_checked(&event);
-                                    checks.update(|map| {
-                                        map.insert(key_change.clone(), on);
-                                    });
-                                }
-                            />
-                            <span>{field.label.clone()}</span>
-                        </label>
-                    </div>
-                </fieldset>
+                <div on:change=move |event| {
+                    let on = event_target_checked(&event);
+                    flag.set(on);
+                    checks.update(|map| {
+                        map.insert(key_change.clone(), on);
+                    });
+                }>
+                    <Checkbox
+                        legend=field.label.clone()
+                        label=field.label
+                        value=flag
+                        disabled=off
+                    />
+                </div>
             }
             .into_any()
         }
-        FieldKind::Select(ref options) | FieldKind::Radio(ref options) => {
-            select_widget(field.clone(), key, current, options.clone(), writable, busy, values, errors)
+        FieldKind::Radio(options) => {
+            values.update(|map| {
+                map.entry(key.clone())
+                    .or_insert_with(|| current.as_str().unwrap_or("").to_owned());
+            });
+            let choice = field_signal(values, &key);
+            let key_change = key.clone();
+            view! {
+                <div on:change=move |event| {
+                    let next = event_target_value(&event);
+                    choice.set(next.clone());
+                    values.update(|map| {
+                        map.insert(key_change.clone(), next);
+                    });
+                }>
+                    <Choices
+                        name=format!("plugin-{key}")
+                        legend=field.label
+                        value=choice
+                        choices=options
+                        disabled=off
+                        error=error_for(errors, key)
+                    />
+                </div>
+            }
+            .into_any()
+        }
+        FieldKind::Select(options) => {
+            values.update(|map| {
+                map.entry(key.clone())
+                    .or_insert_with(|| current.as_str().unwrap_or("").to_owned());
+            });
+            let choice = field_signal(values, &key);
+            let key_change = key.clone();
+            view! {
+                <div on:change=move |event| {
+                    let next = event_target_value(&event);
+                    choice.set(next.clone());
+                    values.update(|map| {
+                        map.insert(key_change.clone(), next);
+                    });
+                }>
+                    <Select
+                        id=format!("plugin-{key}")
+                        label=field.label
+                        value=choice
+                        options=Signal::from(options)
+                        blank=""
+                        disabled=off
+                        error=error_for(errors, key)
+                    />
+                </div>
+            }
+            .into_any()
         }
         FieldKind::Textarea | FieldKind::Json => {
             let initial = match current {
@@ -624,7 +685,7 @@ fn schema_widget(
                     <textarea
                         class="eu-input"
                         id=format!("plugin-{key}")
-                        disabled=move || busy.get() || !writable
+                        disabled=move || off.get()
                         prop:value=move || values.with(|map| map.get(&key).cloned().unwrap_or_default())
                         on:input=move |event| {
                             let next = event_target_value(&event);
@@ -637,7 +698,11 @@ fn schema_widget(
             }
             .into_any()
         }
-        FieldKind::Text(kind) => {
+        FieldKind::Decimal | FieldKind::Text(_) => {
+            let kind = match field.kind {
+                FieldKind::Text(kind) => kind,
+                _ => "text",
+            };
             let initial = match current {
                 Value::String(text) => text,
                 Value::Number(number) => number.to_string(),
@@ -647,23 +712,25 @@ fn schema_widget(
             values.update(|map| {
                 map.entry(key.clone()).or_insert(initial);
             });
+            let input = field_signal(values, &key);
             let key_input = key.clone();
             view! {
-                <Field id=format!("plugin-{key}") label=field.label.clone() error=error_for(errors, key.clone())>
-                    <input
-                        class="eu-input"
+                <div on:input=move |event| {
+                    let next = event_target_value(&event);
+                    input.set(next.clone());
+                    values.update(|map| {
+                        map.insert(key_input.clone(), next);
+                    });
+                }>
+                    <TextField
                         id=format!("plugin-{key}")
-                        type=kind
-                        disabled=move || busy.get() || !writable
-                        prop:value=move || values.with(|map| map.get(&key).cloned().unwrap_or_default())
-                        on:input=move |event| {
-                            let next = event_target_value(&event);
-                            values.update(|map| {
-                                map.insert(key_input.clone(), next);
-                            });
-                        }
+                        label=field.label
+                        value=input
+                        kind=kind
+                        disabled=off
+                        error=error_for(errors, key)
                     />
-                </Field>
+                </div>
             }
             .into_any()
         }
@@ -680,50 +747,59 @@ fn schema_widget(
     }
 }
 
-fn select_widget(
-    field: SchemaField,
-    key: String,
-    current: Value,
-    options: Vec<(String, String)>,
+fn field_signal(values: RwSignal<BTreeMap<String, String>>, key: &str) -> RwSignal<String> {
+    RwSignal::new(values.with_untracked(|map| map.get(key).cloned().unwrap_or_default()))
+}
+
+/// Schema widgets for a declarative plugin form.
+pub fn declarative_form(
+    schema: Value,
     writable: bool,
     busy: RwSignal<bool>,
     values: RwSignal<BTreeMap<String, String>>,
+    checks: RwSignal<BTreeMap<String, bool>>,
     errors: RwSignal<Fields>,
-) -> AnyView {
-    values.update(|map| {
-        map.entry(key.clone())
-            .or_insert_with(|| current.as_str().unwrap_or("").to_owned());
-    });
-    let key_change = key.clone();
-    view! {
-        <Field id=format!("plugin-{key}") label=field.label error=error_for(errors, key.clone())>
-            <select
-                class="eu-input"
-                id=format!("plugin-{key}")
-                disabled=move || busy.get() || !writable
-                on:change=move |event| {
-                    let next = event_target_value(&event);
-                    values.update(|map| {
-                        map.insert(key_change.clone(), next);
-                    });
-                }
-            >
-                <option value="" prop:selected={
-                    let key = key.clone();
-                    move || values.with(|map| map.get(&key).is_none_or(String::is_empty))
-                }></option>
-                {options
-                    .into_iter()
-                    .map(|(choice, name)| {
-                        let own = choice.clone();
-                        let key = key.clone();
-                        view! { <option value=choice prop:selected=move || values.with(|map| map.get(&key).is_some_and(|v| *v == own))>{name}</option> }
-                    })
-                    .collect_view()}
-            </select>
-        </Field>
-    }
-    .into_any()
+) -> impl IntoView {
+    let plugin = StorePlugin {
+        plugin: String::new(),
+        name: String::new(),
+        version: String::new(),
+        version_status: String::new(),
+        status: String::new(),
+        active_version: String::new(),
+        standby_version: None,
+        capabilities: Vec::new(),
+        config: Value::Object(Default::default()),
+        revision: 0,
+        secret_keys: Vec::new(),
+        internal_keys: Vec::new(),
+        config_schema: schema,
+    };
+    config_form(plugin, writable, busy, values, checks, errors)
+}
+
+/// Request body for a declarative plugin form. An empty object is refused by the caller.
+pub fn declarative_body(
+    schema: &Value,
+    values: &BTreeMap<String, String>,
+    checks: &BTreeMap<String, bool>,
+) -> Value {
+    let plugin = StorePlugin {
+        plugin: String::new(),
+        name: String::new(),
+        version: String::new(),
+        version_status: String::new(),
+        status: String::new(),
+        active_version: String::new(),
+        standby_version: None,
+        capabilities: Vec::new(),
+        config: Value::Null,
+        revision: 0,
+        secret_keys: Vec::new(),
+        internal_keys: Vec::new(),
+        config_schema: schema.clone(),
+    };
+    schema_request(&plugin, values, checks)["config"].clone()
 }
 
 pub fn detail_view(plugin: StorePlugin, writable: bool) -> impl IntoView {

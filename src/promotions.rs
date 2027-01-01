@@ -328,9 +328,9 @@ pub fn to_utc(local: &str, timezone: &str) -> Option<String> {
 pub struct PromotionForm {
     pub name: RwSignal<String>,
     pub description: RwSignal<String>,
-    pub kind: RwSignal<&'static str>,
+    pub kind: RwSignal<String>,
     pub code: RwSignal<String>,
-    pub discount: RwSignal<&'static str>,
+    pub discount: RwSignal<String>,
     pub value: RwSignal<String>,
     pub minimum: RwSignal<String>,
     pub starts: RwSignal<String>,
@@ -421,9 +421,9 @@ impl PromotionForm {
         let form = Self {
             name: blank(),
             description: blank(),
-            kind: RwSignal::new(COUPON),
+            kind: RwSignal::new(COUPON.into()),
             code: blank(),
-            discount: RwSignal::new(PERCENT),
+            discount: RwSignal::new(PERCENT.into()),
             value: blank(),
             minimum: blank(),
             starts: blank(),
@@ -447,13 +447,13 @@ impl PromotionForm {
         self.description
             .try_set(p.description.clone().unwrap_or_default());
         self.kind.try_set(if p.kind == AUTOMATIC {
-            AUTOMATIC
+            AUTOMATIC.into()
         } else {
-            COUPON
+            COUPON.into()
         });
         self.code.try_set(p.code.clone().unwrap_or_default());
         let (discount, value) = p.discount_input();
-        self.discount.try_set(discount);
+        self.discount.try_set(discount.to_owned());
         self.value.try_set(value);
         self.minimum.try_set(p.minimum_input());
         self.starts.try_set(to_local(&p.starts_at, &zone));
@@ -523,7 +523,7 @@ impl PromotionForm {
         let value = read(self.value);
         let actions_changed = saved
             .as_ref()
-            .is_none_or(|p| p.discount_input() != (discount, value.clone()));
+            .is_none_or(|p| p.discount_input() != (discount.as_str(), value.clone()));
         let mut actions: Vec<Value> = saved
             .iter()
             .flat_map(|p| &p.actions)
@@ -711,7 +711,7 @@ impl PromotionForm {
                 name="promotion-kind"
                 legend=t("promotion.trigger")
                 value=self.kind
-                choices=vec![(AUTOMATIC, t("promotion.automatic")), (COUPON, t("promotion.coupon"))]
+                choices=vec![(AUTOMATIC.into(), t("promotion.automatic").into()), (COUPON.into(), t("promotion.coupon").into())]
                 disabled=busy
                 error=err("kind")
             />
@@ -722,7 +722,7 @@ impl PromotionForm {
                 name="promotion-discount"
                 legend=t("promotion.discount")
                 value=self.discount
-                choices=vec![(PERCENT, t("promotion.percentage")), (FIXED, t("promotion.fixed"))]
+                choices=vec![(PERCENT.into(), t("promotion.percentage").into()), (FIXED.into(), t("promotion.fixed").into())]
                 disabled=busy
             />
             {hidden.then(|| view! { <p class="eu-label">{t("promotion.hidden")}</p> })}

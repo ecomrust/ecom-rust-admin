@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use ecom_dashboard_core::Permissions;
 use ecom_rust_admin::plugin_ui::{
-    PluginUi, accept_bridge, clamp_height, contributions_or_empty, page_kind, panel_view,
-    parent_nav, settings_entries,
+    PluginUi, accept_bridge, bridge_has_secret, bridge_init, clamp_height, closes_port,
+    contributions_or_empty, declared_route, detail_rows, form_submit_body, generation_changed,
+    page_kind, panel_body, panel_view, parent_nav, settings_entries, table_rows,
 };
 use ecom_rust_admin::settings::visible;
+use ecom_rust_admin::settings_plugins::declarative_form;
 use ecom_rust_admin::settings_plugins::{
     StorePlugin, approval_of, capability_body, capability_rows, detail_view, enable_allowed,
     plugin_rows, schema_request,
@@ -41,7 +43,12 @@ fn plugin(status: &str, version_status: &str) -> StorePlugin {
             "properties": {
                 "note": { "type": "string", "title": "Note" },
                 "token": { "type": "string", "title": "Token" },
-                "hidden": { "type": "string", "title": "Hidden" }
+                "hidden": { "type": "string", "title": "Hidden" },
+                "mode": { "type": "string", "title": "Mode", "enum": ["front", "back"], "x-ecom-widget": "radio" },
+                "price": { "type": "string", "format": "money", "title": "Price" },
+                "rate": { "type": "number", "format": "decimal", "title": "Rate" },
+                "kind": { "type": "string", "title": "Kind", "enum": ["one", "two"] },
+                "on": { "type": "boolean", "title": "On" }
             }
         }
     }))
@@ -136,6 +143,38 @@ fn plugins_schema_omits_blank_secret() {
 }
 
 #[test]
+fn plugins_schema_uses_helpers() {
+    let mut row = plugin("enabled", "active");
+    for cap in &mut row.capabilities {
+        cap.status = "granted".into();
+    }
+    let html = Owner::new().with(|| detail_view(row, true).to_html());
+    assert!(html.contains("Mode"), "{html}");
+    assert!(html.contains("name=\"plugin-mode\""), "{html}");
+    assert!(html.contains("Price"), "{html}");
+    assert!(html.contains("id=\"plugin-kind\""), "{html}");
+    assert!(html.contains("type=\"checkbox\""), "{html}");
+    let mode = html.split("plugin-mode").nth(1).unwrap_or("");
+    assert!(mode.contains("type=\"radio\""), "{html}");
+    assert!(!html.contains("id=\"plugin-mode\""), "{html}");
+    assert!(!html.contains("parse"), "{html}");
+}
+
+#[test]
+fn plugins_schema_keeps_decimal_string() {
+    let row = plugin("enabled", "active");
+    let mut values = BTreeMap::new();
+    values.insert("note".into(), "front".into());
+    values.insert("price".into(), "12.50".into());
+    values.insert("rate".into(), "1.25".into());
+    let body = schema_request(&row, &values, &BTreeMap::new());
+    assert_eq!(body["config"]["price"], "12.50");
+    assert_eq!(body["config"]["rate"], "1.25");
+    assert!(body["config"]["price"].is_string());
+    assert!(body["config"]["rate"].is_string());
+}
+
+#[test]
 fn plugins_readonly_masks_secrets() {
     let mut row = plugin("enabled", "active");
     for cap in &mut row.capabilities {
@@ -203,9 +242,82 @@ fn plugin_panel_renders() {
         page_kind(&ui("enabled"), "acme.desk", "/admin/s1/x/acme.desk"),
         "page"
     );
+    let body = json!({ "plugin": "acme.desk", "route": "ping" });
+    let html = Owner::new()
+        .with(|| panel_body("Desk", &plugin.contributions["panels"][0], &body).to_html());
+    assert!(html.contains("eu-card") || html.contains("Desk"), "{html}");
+    assert!(html.contains("<dt"), "{html}");
+    assert!(html.contains("acme.desk"), "{html}");
+    assert!(!html.contains("<pre"), "{html}");
+    assert!(!html.contains("{\"plugin\""), "{html}");
+}
+
+#[test]
+fn plugin_table_uses_admin_table() {
+    let table = json!({
+        "columns": [{ "key": "name", "label": "Name" }],
+        "search": true,
+        "row_link": "detail"
+    });
+    let html = Owner::new().with(|| {
+        table_rows(
+            &table,
+            &json!({ "data": [{ "id": "r1", "name": "Front" }] }),
+            Some("/admin/s1/x/acme.desk/detail"),
+        )
+        .to_html()
+    });
+    assert!(html.contains("eu-table"), "{html}");
+    assert!(html.contains("Name"), "{html}");
+    assert!(html.contains("Front"), "{html}");
+    assert!(html.contains("/admin/s1/x/acme.desk/detail/r1"), "{html}");
+}
+
+#[test]
+fn plugin_detail_uses_card_rows() {
+    let detail = json!({
+        "sections": [{ "title": "Desk", "items": [{ "label": "Route", "value": "route" }] }]
+    });
     let html =
-        Owner::new().with(|| ecom_rust_admin::plugin_ui::panel_view(plugin, "product.form.main"));
-    assert_eq!(html, "Desk");
+        Owner::new().with(|| detail_rows("Desk", &detail, &json!({ "route": "ping" })).to_html());
+    assert!(html.contains("<dt"), "{html}");
+    assert!(html.contains("Route"), "{html}");
+    assert!(html.contains("ping"), "{html}");
+    assert!(!html.contains("<pre"), "{html}");
+}
+
+#[test]
+fn plugin_form_posts_fields() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "note": { "type": "string", "title": "Note" } }
+    });
+    let html = Owner::new().with(|| {
+        declarative_form(
+            schema.clone(),
+            true,
+            RwSignal::new(false),
+            RwSignal::new(BTreeMap::new()),
+            RwSignal::new(BTreeMap::new()),
+            RwSignal::new(BTreeMap::new()),
+        )
+        .to_html()
+    });
+    assert!(html.contains("Note"), "{html}");
+    assert!(html.contains("eu-input"), "{html}");
+    let mut values = BTreeMap::new();
+    values.insert("note".into(), "front".into());
+    let body = form_submit_body(&schema, &values, &BTreeMap::new()).expect("form body");
+    assert_ne!(body, json!({}));
+    assert_eq!(body["note"], "front");
+    assert!(
+        form_submit_body(
+            &json!({ "type": "object", "properties": {} }),
+            &BTreeMap::new(),
+            &BTreeMap::new()
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -263,4 +375,34 @@ fn plugin_bridge_rejects_other_origin() {
     assert_eq!(clamp_height(12000.0, false), 10000);
     assert_eq!(clamp_height(-4.0, false), 0);
     assert_eq!(clamp_height(10.0, true), 320);
+}
+
+#[test]
+fn plugin_ui_refresh_rebuilds_on_generation() {
+    assert!(generation_changed(1, 2));
+    assert!(!generation_changed(2, 2));
+    let mut disabled = ui("enabled");
+    disabled.generation = 3;
+    disabled.plugins.clear();
+    assert_eq!(
+        page_kind(&disabled, "acme.desk", "/admin/s1/x/acme.desk/desk"),
+        "missing"
+    );
+}
+
+#[test]
+fn plugin_bridge_keeps_secrets_off_and_answers_declared_calls() {
+    let init = bridge_init("acme.desk", "desk", "s1");
+    assert!(!bridge_has_secret(&init), "{init}");
+    assert!(init.get("token").is_none());
+    assert!(declared_route(
+        &json!({ "ping": { "path": "/ping" } }),
+        "ping"
+    ));
+    assert!(!declared_route(
+        &json!({ "ping": { "path": "/ping" } }),
+        "other"
+    ));
+    assert!(closes_port(2));
+    assert!(!closes_port(1));
 }

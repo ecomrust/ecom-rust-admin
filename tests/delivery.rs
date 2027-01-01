@@ -220,7 +220,7 @@ fn pickup_methods_send_their_locations() {
         form.name.set("Counter".into());
         form.amount.set("0".into());
         form.zone.set("z1".into());
-        form.delivery.set("pickup");
+        form.delivery.set("pickup".into());
         assert_eq!(form.call(None), None);
         assert!(
             form.errors
@@ -243,7 +243,7 @@ fn pickup_methods_send_their_locations() {
         assert!(details.contains("Pickup locations") && !details.contains("Everywhere"));
         let edit = MethodForm::new(Some(&created));
         assert_eq!(edit.delivery.get_untracked(), "pickup");
-        edit.delivery.set("shipping");
+        edit.delivery.set("shipping".into());
         let body = edit.call(Some("m1")).unwrap().body.unwrap();
         assert_eq!(body["fulfillment_type"], "shipping");
         assert!(body.get("stock_location_ids").is_none());

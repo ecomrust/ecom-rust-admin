@@ -3708,6 +3708,8 @@ async function pluginsFlow({ store, base }) {
   assert.ok(products.data?.[0]?.id, "a product for the plugin panel");
   await page.goto(`${base}/products/${products.data[0].id}`);
   await page.see("Desk");
+  const panelText = await page.text();
+  assert.equal(panelText.includes('{"plugin":"acme.desk"'), false, "plugin panel dumped JSON");
   await checkLayouts("plugin-panel", { desktop: true, mobile: true });
 
   const staff = await staffHeaders(store);
@@ -3747,6 +3749,17 @@ async function pluginsFlow({ store, base }) {
     const height = await page.eval(() => document.querySelector("iframe")?.getBoundingClientRect().height);
     return height === 10000;
   });
+  await new Promise((resolve) => setTimeout(resolve, 12000));
+  const afterTimeout = await page.eval(() => ({
+    iframe: Boolean(document.querySelector("iframe")),
+    text: document.body.innerText,
+  }));
+  assert.equal(
+    afterTimeout.text.includes("This plugin screen did not start."),
+    false,
+    "desk iframe was replaced by the timeout copy",
+  );
+  assert.equal(afterTimeout.iframe, true, "desk iframe disappeared after the handshake window");
   await page.eval(() => {
     const iframe = document.querySelector("iframe");
     iframe.src = iframe.src;

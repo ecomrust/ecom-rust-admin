@@ -103,28 +103,31 @@ pub fn settings_page(ctx: RouteCtx) -> impl IntoView {
     }
 }
 
-fn settings_groups(
+/// Settings groups with plugin entries kept as owned strings for this render.
+pub fn settings_groups(
     permissions: &ecom_dashboard_core::Permissions,
     tenant: &ecom_dashboard_core::TenantCtx,
     ui: crate::plugin_ui::PluginUi,
 ) -> AnyView {
-    let mut groups = visible(permissions);
+    let mut groups: Vec<(String, Vec<(String, String)>)> = visible(permissions)
+        .into_iter()
+        .map(|(group, links)| {
+            (
+                group.to_owned(),
+                links
+                    .into_iter()
+                    .map(|(path, label)| (path.to_owned(), label.to_owned()))
+                    .collect(),
+            )
+        })
+        .collect();
     for entry in crate::plugin_ui::settings_entries(&ui) {
         if let Some((_, links)) = groups.iter_mut().find(|(group, _)| *group == entry.group) {
             if !links.iter().any(|(_, label)| *label == entry.label) {
-                links.push((
-                    Box::leak(entry.path.into_boxed_str()),
-                    Box::leak(entry.label.into_boxed_str()),
-                ));
+                links.push((entry.path, entry.label));
             }
         } else {
-            groups.push((
-                Box::leak(entry.group.into_boxed_str()),
-                vec![(
-                    Box::leak(entry.path.into_boxed_str()),
-                    Box::leak(entry.label.into_boxed_str()),
-                )],
-            ));
+            groups.push((entry.group, vec![(entry.path, entry.label)]));
         }
     }
     if groups.is_empty() {
@@ -137,7 +140,7 @@ fn settings_groups(
             let links = entries
                 .into_iter()
                 .map(|(path, label)| {
-                    let href = tenant.href(path);
+                    let href = tenant.href(&path);
                     view! { <li><a href=href>{label}</a></li> }
                 })
                 .collect_view();

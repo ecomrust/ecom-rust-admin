@@ -85,8 +85,8 @@ fn coupon_and_automatic_promotions_send_one_order_discount() {
         let auto = PromotionForm::new(None, context());
         auto.name.set("Sale".into());
         auto.code.set("ignored".into());
-        auto.kind.set("automatic");
-        auto.discount.set("flat_rate");
+        auto.kind.set("automatic".into());
+        auto.discount.set("flat_rate".into());
         auto.value.set("0.00".into());
         assert_eq!(auto.call(), None);
         auto.value.set("5".into());
@@ -192,7 +192,7 @@ fn hidden_rules_and_actions_are_noted_and_kept_in_place() {
                 .contains(t("promotion.hidden"))
         );
         let form = PromotionForm::new(Some(&limited), context());
-        form.discount.set("flat_rate");
+        form.discount.set("flat_rate".into());
         form.value.set("5".into());
         let sent = form.call().unwrap().body.unwrap();
         assert!(sent.get("rules").is_none());
