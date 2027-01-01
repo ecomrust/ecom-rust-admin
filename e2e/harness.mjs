@@ -178,6 +178,8 @@ class Page {
     this.pending = new Map();
     this.problems = [];
     this.requests = [];
+    this.pluginUiPending = new Set();
+    this.pluginUiDone = 0;
     this.intercept = null;
     this.ready = new Promise((done) => socket.addEventListener("open", done));
     socket.addEventListener("message", ({ data }) => {
@@ -204,6 +206,10 @@ class Page {
     }
     if (method === "Network.requestWillBeSent" && params.request.url.includes("/api/")) {
       this.requests.push({ method: params.request.method, url: params.request.url });
+      if (params.request.url.includes("/plugin_ui")) this.pluginUiPending.add(params.requestId);
+    }
+    if (method === "Network.loadingFinished" && this.pluginUiPending.delete(params.requestId)) {
+      this.pluginUiDone += 1;
     }
     if (method === "Fetch.requestPaused" && params.responseStatusCode !== undefined) {
       const rewriter = this.rewriter;
@@ -293,15 +299,28 @@ class Page {
     return result.value;
   }
 
+  async waitPluginUi(doneBefore) {
+    const path = await this.eval(() => location.pathname);
+    if (!/\/admin\/[0-9a-f-]{36}(\/|$)/.test(path)) return;
+    await until("plugin_ui", () => this.pluginUiDone > doneBefore);
+    // The shell rebuilds once when that first plugin_ui answer arrives.
+    await sleep(50);
+    await until("plugin ui shell", async () => !(await this.exists('[role="status"][aria-busy="true"]')));
+  }
+
   async goto(url) {
+    const doneBefore = this.pluginUiDone;
     await this.send("Page.navigate", { url });
     await this.settled();
+    await this.waitPluginUi(doneBefore);
   }
 
   async reload() {
+    const doneBefore = this.pluginUiDone;
     await this.eval(() => (window.stale = true));
     await this.send("Page.reload");
     await until("reload", () => this.eval(() => !window.stale && document.readyState === "complete"));
+    await this.waitPluginUi(doneBefore);
   }
 
   async settled() {

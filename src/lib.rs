@@ -23,10 +23,16 @@ pub mod settings_webhooks;
 pub mod transfers;
 pub mod ui;
 
-use ecom_dashboard_core::{Dashboard, DashboardBuilder, Route};
+use ecom_dashboard_core::{AdminClient, Dashboard, DashboardBuilder, Route};
 
 pub fn dashboard() -> DashboardBuilder {
+    let client = AdminClient::browser();
     Dashboard::builder()
+        .client(client.clone())
+        .plugin_nav({
+            let client = client.clone();
+            move || plugin_ui::shell_plugin_nav(&client)
+        })
         .page(Route::Setup, auth::setup_page)
         .page(Route::Login, auth::login_page)
         .page(Route::StorePicker, auth::store_picker)

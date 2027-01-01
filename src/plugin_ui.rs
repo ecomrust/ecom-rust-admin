@@ -1,8 +1,9 @@
 //! Declarative plugin contributions and the sandboxed screen host.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use ecom_dashboard_core::{ClientError, RouteCtx, StoreClient};
+use ecom_dashboard_core::{AdminClient, ClientError, PluginNavChild, RouteCtx, StoreClient};
 use ecom_ui::{Button, ButtonVariant, ConfirmDialog, TextField, format_money};
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
@@ -139,6 +140,103 @@ pub fn parent_nav(ui: &PluginUi) -> Vec<NavChild> {
         }
     }
     out
+}
+
+thread_local! {
+    static NAV_UI: RefCell<Option<ArcRwSignal<PluginUi>>> = const { RefCell::new(None) };
+    #[cfg(target_arch = "wasm32")]
+    static NAV_STORE: RefCell<String> = const { RefCell::new(String::new()) };
+    #[cfg(target_arch = "wasm32")]
+    static NAV_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(target_arch = "wasm32")]
+    static NAV_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn nav_ui() -> ArcRwSignal<PluginUi> {
+    NAV_UI.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(ui) = slot.clone() {
+            return ui;
+        }
+        let ui = ArcRwSignal::new(PluginUi::default());
+        *slot = Some(ui.clone());
+        ui
+    })
+}
+
+/// Runtime plugin rows for the shell. Parent, label, and path match `parent_nav`.
+pub fn shell_plugin_nav(client: &AdminClient) -> Vec<PluginNavChild> {
+    let ui = nav_ui();
+    #[cfg(target_arch = "wasm32")]
+    load_nav_ui(client, ui.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = client;
+    parent_nav(&ui.get())
+        .into_iter()
+        .map(|child| PluginNavChild {
+            parent: child.parent,
+            label: child.label,
+            path: child.path,
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_id_from_path(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix(ecom_dashboard_core::BASE_PATH)?
+        .strip_prefix('/')?;
+    let store = rest.split('/').next().filter(|store| !store.is_empty())?;
+    Some(store.to_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_nav_ui(client: &AdminClient, ui: ArcRwSignal<PluginUi>) {
+    let location = use_location();
+    if !NAV_WATCH.replace(true) {
+        let focus_client = client.clone();
+        let focus_ui = ui.clone();
+        window_event_listener(leptos::ev::focus, move |_| {
+            reload_nav_ui(focus_client.clone(), focus_ui.clone())
+        });
+        let interval_client = client.clone();
+        let interval_ui = ui.clone();
+        set_interval(
+            move || reload_nav_ui(interval_client.clone(), interval_ui.clone()),
+            std::time::Duration::from_millis(u64::from(REFRESH_MS)),
+        );
+    }
+    let Some(store) = store_id_from_path(&location.pathname.get()) else {
+        return;
+    };
+    let same = NAV_STORE.with(|known| known.borrow().as_str() == store);
+    if same && NAV_RUN.get() > 0 {
+        return;
+    }
+    NAV_STORE.with(|known| *known.borrow_mut() = store.clone());
+    fetch_nav_ui(client.clone(), ui, store);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn reload_nav_ui(client: AdminClient, ui: ArcRwSignal<PluginUi>) {
+    let store = NAV_STORE.with(|known| known.borrow().clone());
+    if store.is_empty() {
+        return;
+    }
+    fetch_nav_ui(client, ui, store);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_nav_ui(client: AdminClient, ui: ArcRwSignal<PluginUi>, store: String) {
+    let run = NAV_RUN.get() + 1;
+    NAV_RUN.set(run);
+    let api = client.store(store);
+    leptos::task::spawn_local(async move {
+        let loaded = contributions_or_empty(load(&api).await);
+        if NAV_RUN.get() == run && ui.try_get_untracked().as_ref() != Some(&loaded) {
+            ui.try_set(loaded);
+        }
+    });
 }
 
 pub fn unavailable(status: &str) -> bool {

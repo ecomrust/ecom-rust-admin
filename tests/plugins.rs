@@ -2,7 +2,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use ecom_dashboard_core::Permissions;
+use ecom_dashboard_core::{Permissions, PluginNavChild, navigation, with_plugin_nav};
 use ecom_rust_admin::plugin_ui::{
     PluginUi, accept_bridge, bridge_has_secret, bridge_init, clamp_height, closes_port,
     contributions_or_empty, declared_route, detail_rows, form_submit_body, generation_changed,
@@ -350,6 +350,31 @@ fn plugin_settings_group_on_index() {
     assert_eq!(entries[0].path, "x/acme.desk/desk.panel");
 }
 
+fn plugin_children(ui: &PluginUi) -> Vec<PluginNavChild> {
+    parent_nav(ui)
+        .into_iter()
+        .map(|child| PluginNavChild {
+            parent: child.parent,
+            label: child.label,
+            path: child.path,
+        })
+        .collect()
+}
+
+fn nav_perms() -> Permissions {
+    perms(&[
+        "write_products",
+        "read_categories",
+        "read_orders",
+        "read_stock",
+        "read_customers",
+        "read_gift_cards",
+        "read_store_credits",
+        "read_promotions",
+        "read_settings",
+    ])
+}
+
 #[test]
 fn plugin_parent_nav() {
     let children = parent_nav(&ui("enabled"));
@@ -357,6 +382,43 @@ fn plugin_parent_nav() {
     assert_eq!(children[0].parent, "products");
     assert_eq!(children[0].path, "x/acme.desk/desk.nav");
     assert_eq!(children[0].label, "Desk");
+    let nav = with_plugin_nav(&navigation(&nav_perms()), &plugin_children(&ui("enabled")));
+    let products = nav
+        .iter()
+        .find(|entry| entry.key == "products")
+        .expect("products");
+    assert!(
+        products.children.iter().any(|child| {
+            child.label.as_deref() == Some("Desk") && child.path == "x/acme.desk/desk.nav"
+        }),
+        "{products:?}"
+    );
+}
+
+#[test]
+fn plugin_parent_nav_nests_under_categories() {
+    let mut loaded = ui("enabled");
+    loaded.plugins[0].contributions["navigation"][0]["parent"] = json!("categories");
+    let children = parent_nav(&loaded);
+    assert_eq!(children[0].parent, "categories");
+    assert_eq!(children[0].label, "Desk");
+    assert_eq!(children[0].path, "x/acme.desk/desk.nav");
+    let nav = with_plugin_nav(&navigation(&nav_perms()), &plugin_children(&loaded));
+    let products = nav
+        .iter()
+        .find(|entry| entry.key == "products")
+        .expect("products");
+    let categories = products
+        .children
+        .iter()
+        .find(|entry| entry.key == "categories")
+        .expect("categories");
+    assert!(
+        categories.children.iter().any(|child| {
+            child.label.as_deref() == Some("Desk") && child.path == "x/acme.desk/desk.nav"
+        }),
+        "{categories:?}"
+    );
 }
 
 #[test]

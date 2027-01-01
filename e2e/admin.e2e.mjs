@@ -1304,8 +1304,7 @@ async function fulfillment({ store, base, shopper, variant, method }) {
   const orderGate = new Promise((done) => (openOrder = done));
   let orderHeld = false;
   await page.rewriting(async (req, body) => {
-    if (stale && req.url.endsWith("/fulfillments")) {
-      stale = false;
+    if (stale && !opened && req.url.endsWith("/fulfillments")) {
       return { ...body, data: body.data.map((f, i) => (i === 1 ? { ...f, status: "unfulfilled", tracking_number: null, fulfilled_at: null } : f)) };
     }
     if (opened && req.method === "GET" && req.url.endsWith(`/orders/${other.id}`)) {
@@ -3698,6 +3697,67 @@ async function pluginsFlow({ store, base }) {
   await page.click("Enable plugin");
   await page.see("Plugin enabled.");
   await checkLayouts("plugin-detail", { desktop: true, mobile: true });
+
+  const staffNav = await staffHeaders(store);
+  const liveUi = await api("GET", "/admin/plugin_ui?locale=en", staffNav);
+  const parented = [];
+  for (const plugin of liveUi.plugins || []) {
+    for (const entry of plugin.contributions?.navigation || []) {
+      if (!entry.parent) continue;
+      const pageId = entry.page || entry.id || "";
+      parented.push({
+        parent: entry.parent,
+        label: String(entry.label || "").replace(/^@/, ""),
+        path: `x/${plugin.plugin}/${pageId}`,
+      });
+    }
+  }
+  await page.rewriting((req, body) => {
+    if (!req.url.includes("/plugin_ui")) return null;
+    const plugins = body.plugins || [];
+    const desk = plugins.find((plugin) => plugin.plugin === "acme.desk");
+    if (!desk) return null;
+    desk.contributions = desk.contributions || {};
+    const navigation = [...(desk.contributions.navigation || [])];
+    if (!navigation.some((entry) => entry.parent === "products")) {
+      navigation.push({
+        id: "desk.nav",
+        label: "Desk nav",
+        page: "desk.nav",
+        parent: "products",
+      });
+    }
+    if (!navigation.some((entry) => entry.parent === "categories")) {
+      navigation.push({
+        id: "desk.cat",
+        label: "Desk category",
+        page: "desk.cat",
+        parent: "categories",
+      });
+    }
+    desk.contributions.navigation = navigation;
+    return body;
+  });
+  await page.goto(`${base}/products`);
+  await until("parented plugin nav", async () => {
+    const links = await page.eval(() =>
+      [...document.querySelectorAll("nav a")].map((a) => ({
+        label: a.innerText.trim(),
+        href: a.getAttribute("href") || "",
+      })),
+    );
+    const products = links.some(
+      (link) => link.label === "Desk nav" && link.href.includes("/x/acme.desk/desk.nav"),
+    );
+    const categories = links.some(
+      (link) => link.label === "Desk category" && link.href.includes("/x/acme.desk/desk.cat"),
+    );
+    const live = parented.every((row) =>
+      links.some((link) => link.label === row.label && link.href.includes(`/${row.path}`)),
+    );
+    return products && categories && live;
+  });
+  await page.rewriting(null);
 
   await page.goto(`${base}/settings`);
   await page.see("Desk");
