@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{self, encode};
-use crate::customers::Customer;
 use crate::locale::{items, t};
 use crate::products::{load_with, tenant};
 use crate::ui::{
@@ -199,13 +198,22 @@ pub fn company_page(ctx: RouteCtx) -> impl IntoView {
     });
     view! {
         <div class="stack page">
-            {detail.view(Some(4), move |company: Company| company_detail(tenant.api.clone(), writable, company, detail))}
+            {detail.view(Some(4), move |company: Company| {
+                company_detail(
+                    tenant.api.clone(),
+                    tenant.api.store_id().to_owned(),
+                    writable,
+                    company,
+                    detail,
+                )
+            })}
         </div>
     }
 }
 
 fn company_detail(
     api: StoreClient,
+    store: String,
     writable: bool,
     company: Company,
     detail: crate::ui::Load<Company>,
@@ -260,8 +268,7 @@ fn company_detail(
         api::list::<Reason>(&api, "/tax_exemption_reasons").await
     });
     let customers = load_with(api.clone(), |api| async move {
-        api.get::<crate::api::Page<Customer>>("/customers?limit=25")
-            .await
+        crate::customers::all_customers(&api).await
     });
     let children = load_with(api.clone(), |api| async move {
         api::list::<Company>(&api, "/companies").await
@@ -309,7 +316,10 @@ fn company_detail(
                 let current = company.id.clone();
                 move |rows: Vec<Company>| {
                     rows.into_iter().filter(|row| row.root_id == root).map(|row| {
-                        let href = format!("companies/{}", encode(&row.id));
+                        let href = ecom_dashboard_core::store_href(
+                            &store,
+                            &format!("companies/{}", encode(&row.id)),
+                        );
                         let mark = if row.id == current { " *" } else { "" };
                         view! { <p><a href=href>{format!("{}{}", row.name, mark)}</a> " · " {row.kind.clone()}</p> }
                     }).collect_view()
@@ -382,8 +392,8 @@ fn company_detail(
                     });
                 }>
                     <Select id="company-customer" label=t("groups.customer") value=customer blank=t("groups.choose_customer")
-                        options=Signal::derive(move || customers.state.get().and_then(Result::ok).map(|page| {
-                            page.data.into_iter().map(|c| (c.id, c.email)).collect()
+                        options=Signal::derive(move || customers.state.get().and_then(Result::ok).map(|rows| {
+                            rows.into_iter().map(|c| (c.id, c.email)).collect()
                         }).unwrap_or_default())/>
                     <Select id="company-role" label=t("companies.role") value=role blank=""
                         options=Signal::derive(|| vec![("admin".into(), t("companies.admin").into()), ("buyer".into(), t("companies.buyer").into())])/>

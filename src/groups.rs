@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{self, encode};
-use crate::customers::Customer;
 use crate::locale::{items, t};
 use crate::products::{load_with, tenant};
 use crate::ui::{
@@ -141,8 +140,7 @@ pub fn group_page(ctx: RouteCtx) -> impl IntoView {
         }
     });
     let customers = load_with(tenant.api.clone(), |api| async move {
-        api.get::<crate::api::Page<Customer>>("/customers?limit=25")
-            .await
+        crate::customers::all_customers(&api).await
     });
     let catalogs = load_with(tenant.api.clone(), |api| async move {
         api::list::<crate::b2b::Catalog>(&api, "/catalogs").await
@@ -208,8 +206,8 @@ pub fn group_page(ctx: RouteCtx) -> impl IntoView {
                                 });
                             }>
                                 <Select id="group-customer" label=t("groups.customer") value=customer blank=t("groups.choose_customer")
-                                    options=Signal::derive(move || customers.state.get().and_then(Result::ok).map(|page| {
-                                        page.data.into_iter().map(|c| (c.id, c.email)).collect()
+                                    options=Signal::derive(move || customers.state.get().and_then(Result::ok).map(|rows| {
+                                        rows.into_iter().map(|c| (c.id, c.email)).collect()
                                     }).unwrap_or_default())/>
                                 <Button submit=true>{t("groups.add")}</Button>
                             </form>

@@ -246,7 +246,13 @@ pub fn catalog_page(ctx: RouteCtx) -> impl IntoView {
     view! {
         <div class="stack page">
             {detail.view(Some(4), move |catalog: Catalog| {
-                catalog_detail(tenant.api.clone(), writable, catalog, detail)
+                catalog_detail(
+                    tenant.api.clone(),
+                    tenant.api.store_id().to_owned(),
+                    writable,
+                    catalog,
+                    detail,
+                )
             })}
         </div>
     }
@@ -254,6 +260,7 @@ pub fn catalog_page(ctx: RouteCtx) -> impl IntoView {
 
 fn catalog_detail(
     api: StoreClient,
+    store: String,
     writable: bool,
     catalog: Catalog,
     detail: crate::ui::Load<Catalog>,
@@ -264,9 +271,14 @@ fn catalog_detail(
         move |api| {
             let id = id.clone();
             async move {
+                let currency = api::context(&api).await?.default_currency;
                 api::list::<CatalogProduct>(
                     &api,
-                    &format!("/catalogs/{}/products?currency=USD", encode(&id)),
+                    &format!(
+                        "/catalogs/{}/products?currency={}",
+                        encode(&id),
+                        encode(&currency)
+                    ),
                 )
                 .await
             }
@@ -316,7 +328,10 @@ fn catalog_detail(
         <Card title=t("catalogs.details")>
             <p>{t("col.status")} ": " {status.clone()}</p>
             {price_list.clone().map(|list| {
-                let href = format!("products/price-lists/{}", encode(&list));
+                let href = ecom_dashboard_core::store_href(
+                    &store,
+                    &format!("products/price-lists/{}", encode(&list)),
+                );
                 view! { <p><a href=href>{t("catalogs.open_price_list")}</a></p> }
             })}
             <TextField id="catalog-edit-name" label=t("catalogs.name") value=name disabled=Signal::derive(move || !writable || busy.get())/>
@@ -448,7 +463,7 @@ fn catalog_detail(
             })}
         </Card>
         <Card title=t("catalogs.audience")>
-            {assignments.into_iter().map(|assignment| {
+            {assignments.clone().into_iter().map(|assignment| {
                 let label = if assignment.audience_type == "company" {
                     format!("{} {}", t("catalogs.company"), assignment.company_id.clone().unwrap_or_default())
                 } else {
@@ -474,7 +489,7 @@ fn catalog_detail(
                     </p>
                 }
             }).collect_view()}
-            {writable.then(|| view! {
+            {(writable && assignments.is_empty()).then(|| view! {
                 <form class="stack" aria-label=t("catalogs.assign") on:submit=move |event| {
                     event.prevent_default();
                     let Some(body) = assignment_body(&audience_kind.get_untracked(), &audience_id.get_untracked()) else { return; };
@@ -508,7 +523,9 @@ pub fn price_lists_page(ctx: RouteCtx) -> impl IntoView {
     let tenant = tenant(&ctx);
     let writable = tenant.permissions.can("write_products");
     let list = load_with(tenant.api.clone(), |api| async move {
-        api::list::<PriceList>(&api, "/price_lists").await
+        let rows = api::list::<PriceList>(&api, "/price_lists").await?;
+        let catalogs = api::list::<Catalog>(&api, "/catalogs").await?;
+        Ok((rows, catalogs))
     });
     let creating = creating(writable);
     let here = tenant.href("products/price-lists");
@@ -528,7 +545,7 @@ pub fn price_lists_page(ctx: RouteCtx) -> impl IntoView {
     view! {
         <div class="stack page">
             <Header title=t("price_lists.title")>
-                { { let create_header = create_header.clone(); move || (writable && !creating.get() && list.state.with(|s| matches!(s, Some(Ok(rows)) if !rows.is_empty()))).then(create_header.clone()) } }
+                { { let create_header = create_header.clone(); move || (writable && !creating.get() && list.state.with(|s| matches!(s, Some(Ok((rows, _))) if !rows.is_empty()))).then(create_header.clone()) } }
             </Header>
             {move || creating.get().then(|| view! {
                 <form class="eu-card stack" aria-label=t("price_lists.create") novalidate
@@ -562,7 +579,7 @@ pub fn price_lists_page(ctx: RouteCtx) -> impl IntoView {
                     </div>
                 </form>
             })}
-            {list.view(Some(3), move |rows: Vec<PriceList>| {
+            {list.view(Some(3), move |(rows, catalogs): (Vec<PriceList>, Vec<Catalog>)| {
                 if rows.is_empty() {
                     let create = create_empty.clone();
                     return view! {
@@ -574,7 +591,12 @@ pub fn price_lists_page(ctx: RouteCtx) -> impl IntoView {
                 let count = rows.len();
                 let body = rows.into_iter().map(|row| {
                     let link = store.with_value(|s| ecom_dashboard_core::store_href(s, &format!("products/price-lists/{}", encode(&row.id))));
-                    let owner = row.catalog_id.clone().unwrap_or_else(|| t("price_lists.standalone").into());
+                    let owner = row
+                        .catalog_id
+                        .as_ref()
+                        .and_then(|id| catalogs.iter().find(|catalog| &catalog.id == id))
+                        .map(|catalog| catalog.name.clone())
+                        .unwrap_or_else(|| t("price_lists.standalone").into());
                     view! {
                         <tr>
                             <td><a class="clamp" href=link>{row.name}</a></td>
@@ -608,13 +630,22 @@ pub fn price_list_page(ctx: RouteCtx) -> impl IntoView {
     });
     view! {
         <div class="stack page">
-            {detail.view(Some(3), move |list: PriceList| price_list_detail(tenant.api.clone(), writable, list, detail))}
+            {detail.view(Some(3), move |list: PriceList| {
+                price_list_detail(
+                    tenant.api.clone(),
+                    tenant.api.store_id().to_owned(),
+                    writable,
+                    list,
+                    detail,
+                )
+            })}
         </div>
     }
 }
 
 fn price_list_detail(
     api: StoreClient,
+    store: String,
     writable: bool,
     list: PriceList,
     detail: crate::ui::Load<PriceList>,
@@ -652,7 +683,10 @@ fn price_list_detail(
             <p>{list.name.clone()}</p>
             <p>{t("col.status")} ": " {status.clone()}</p>
             {list.catalog_id.clone().map(|catalog| {
-                let href = format!("products/catalogs/{}", encode(&catalog));
+                let href = ecom_dashboard_core::store_href(
+                    &store,
+                    &format!("products/catalogs/{}", encode(&catalog)),
+                );
                 view! { <p><a href=href>{t("price_lists.open_catalog")}</a></p> }
             })}
             {writable.then(|| view! {
@@ -716,14 +750,19 @@ fn price_list_detail(
                     let api = api_store.get_value();
                     let id = list_id.get_value();
                     spawn_write(async move {
-                        let body = json!({ "prices": [{
-                            "variant_id": variant_id,
-                            "price_list_id": id,
-                            "min_quantity": min_quantity,
-                            "price": { "amount": price, "currency": "USD" }
-                        }]});
-                        match api.request::<Value>("POST", "/prices/bulk_upsert", Some(body)).await {
-                            Ok(_) => products.reload(),
+                        match api::context(&api).await {
+                            Ok(context) => {
+                                let body = json!({ "prices": [{
+                                    "variant_id": variant_id,
+                                    "price_list_id": id,
+                                    "min_quantity": min_quantity,
+                                    "price": { "amount": price, "currency": context.default_currency }
+                                }]});
+                                match api.request::<Value>("POST", "/prices/bulk_upsert", Some(body)).await {
+                                    Ok(_) => products.reload(),
+                                    Err(err) => error.set(Some(write_error(&err, t("common.save_error"), &[]))),
+                                }
+                            }
                             Err(err) => error.set(Some(write_error(&err, t("common.save_error"), &[]))),
                         }
                     });
