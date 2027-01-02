@@ -61,6 +61,22 @@ pub fn customers_path(search: &str, cursor: Option<&str>) -> String {
     page_path(CUSTOMERS, &[(SEARCH, search)], cursor)
 }
 
+/// Every customer, following the list cursor until the last page.
+pub async fn all_customers(api: &StoreClient) -> Result<Vec<Customer>, ClientError> {
+    let mut cursor = None;
+    let mut rows = Vec::new();
+    loop {
+        let page = api
+            .get::<crate::api::Page<Customer>>(&customers_path("", cursor.as_deref()))
+            .await?;
+        rows.extend(page.data);
+        match page.meta.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => return Ok(rows),
+        }
+    }
+}
+
 pub fn customer_path(id: &str) -> String {
     format!("{CUSTOMERS}/{}", encode(id))
 }

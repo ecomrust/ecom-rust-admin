@@ -197,6 +197,7 @@ fn navigation_follows_permission_keys() {
             "orders",
             "inventory",
             "customers",
+            "companies",
             "loyalty",
             "promotions",
             "settings",
