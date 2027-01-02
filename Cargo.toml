@@ -5,8 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-ecom-dashboard-core = { git = "https://github.com/ecomrust/ecom-rust", rev = "beb095fcd0ce8562e7e955057b8d9f494ac29611" }
-ecom-ui = { git = "https://github.com/ecomrust/ecom-rust", rev = "beb095fcd0ce8562e7e955057b8d9f494ac29611" }
+ecom-dashboard-core = { git = "https://github.com/ecomrust/ecom-rust", rev = "8e8884a28b27404ea77f98e51dddb46ab985bb76" }
+ecom-ui = { git = "https://github.com/ecomrust/ecom-rust", rev = "8e8884a28b27404ea77f98e51dddb46ab985bb76" }
 leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
 leptos_router = "=0.8.17"
 serde = { version = "=1.0.230", features = ["derive"] }

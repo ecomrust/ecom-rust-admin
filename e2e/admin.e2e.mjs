@@ -578,6 +578,7 @@ async function run() {
   await pricing({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id, productPath });
   await webhooks({ store, base });
   await customers({ store, base, shopper, variant: mug.default_variant_id, method: delivery.data[0].id });
+  await b2b({ store, base });
   await digitalGoods({ store, base, shopper });
   await pickup({ store, base, shopper });
   await loyalty({ store, base, shopper });
@@ -593,6 +594,8 @@ async function run() {
   await page.see("Sign in to admin");
   await page.goto(orderUrl);
   await page.see("Sign in to admin");
+
+  await eurListPrice();
 }
 
 async function inventory({ store, base, productPath, order, shopper }) {
@@ -899,12 +902,16 @@ async function storeSettings({ store, base }) {
   );
   assert.deepEqual(nav.filter((label, i, all) => all.indexOf(label) === i), [
     "Products",
+    "Catalogs",
+    "Price lists",
     "Categories",
     "Options",
     "Orders",
     "Inventory",
     "Transfers",
     "Customers",
+    "Customer groups",
+    "Companies",
     "Loyalty",
     "Gift cards",
     "Store credit",
@@ -3654,6 +3661,252 @@ async function csvImportExport({ store, base }) {
   await page.see("Import CSV");
   await page.settled();
   await page.rewriting(null);
+}
+
+async function b2b({ store, base }) {
+  step("b2b");
+  const staff = await staffHeaders(store);
+  const products = (await api("GET", "/admin/products", staff)).data;
+  const product = products.find((row) => row.name === "Stoneware Mug") || products[0];
+  assert.ok(product, "product for catalog");
+  const customers = (await api("GET", "/admin/customers", staff)).data;
+  const customer = customers[0];
+  assert.ok(customer, "customer for company");
+
+  await api("POST", "/admin/customers", staff, { email: "beyond@example.com" });
+  const firstCustomers = await api("GET", "/admin/customers?limit=25", staff);
+  const laterCustomers = [];
+  let customerCursor = firstCustomers.meta?.next_cursor;
+  while (customerCursor) {
+    const next = await api("GET", `/admin/customers?limit=25&cursor=${encodeURIComponent(customerCursor)}`, staff);
+    laterCustomers.push(...next.data);
+    customerCursor = next.meta?.next_cursor;
+  }
+  const later = laterCustomers[0];
+  assert.ok(later, "customer past the first page");
+  assert.equal(firstCustomers.data.some((row) => row.id === later.id), false);
+
+  await page.click("Customer groups", "nav");
+  await page.see("No customer groups yet");
+  await checkLayouts("customer-groups-empty", { desktop: true, mobile: true });
+  await page.click("Create customer group");
+  await page.fill("Group name", "Wholesale");
+  await page.click("Create customer group", "form");
+  await page.see("Wholesale");
+  await page.choose("#group-customer", later.email);
+  await page.click("Add customer");
+  await page.see(later.id);
+
+  await page.click("Companies", "nav");
+  await page.see("No companies yet");
+  await checkLayouts("companies-empty", { desktop: true, mobile: true });
+  await page.click("Create company");
+  await page.fill("Company name", "Acme");
+  await page.click("Require a PO number");
+  await page.click("Create company", "form");
+  await page.see("Acme");
+  await page.goto(`${base}/companies`);
+  await page.see("Required");
+  await page.click("Acme");
+  await page.choose("#company-customer", later.email);
+  await page.choose("#company-role", "Buyer");
+  await page.click("Add member");
+  await page.see(later.email);
+  await page.see("buyer");
+  await page.fill("Tax kind", "eu_vat");
+  await page.fill("Tax value", "DE123");
+  await page.click("Add tax identifier");
+  await page.see("DE123");
+  await page.fill("Certificate number", "RS-1");
+  await page.click("Add exemption certificate");
+  await page.see("RS-1");
+
+  await page.goto(`${base}/companies?new`);
+  await page.fill("Company name", "West");
+  await page.choose("#company-parent", "Acme");
+  await page.click("Create company", "form");
+  await page.see("West");
+  await page.see("division");
+  const tree = (await api("GET", "/admin/companies", staff)).data;
+  const acmeRoot = tree.find((row) => row.name === "Acme");
+  const west = tree.find((row) => row.name === "West");
+  await page.goto(`${base}/companies/${acmeRoot.id}`);
+  await page.see("West");
+  await page.click("West");
+  await until("company tree", async () => (await page.path()) === `/admin/${store}/companies/${west.id}`);
+  assert.equal((await page.text()).includes("This page does not exist."), false);
+  await page.see("division");
+
+  await page.click("Catalogs", "nav");
+  await page.see("No catalogs yet");
+  await checkLayouts("catalogs-empty", { desktop: true, mobile: true });
+  await page.click("Create catalog");
+  await page.fill("Catalog name", "Trade");
+  await page.click("Create catalog", "form");
+  await page.see("Open price list");
+  const catalogRow = (await api("GET", "/admin/catalogs", staff)).data.find((row) => row.name === "Trade");
+  const catalog = await api("GET", `/admin/catalogs/${catalogRow.id}`, staff);
+  await page.click("Open price list");
+  await until("owned price list", async () => (await page.path()) === `/admin/${store}/products/price-lists/${catalog.price_list_id}`);
+  assert.equal((await page.text()).includes("This page does not exist."), false);
+  await page.see("Open catalog");
+  await page.click("Open catalog");
+  await until("owned catalog", async () => (await page.path()) === `/admin/${store}/products/catalogs/${catalog.id}`);
+  assert.equal((await page.text()).includes("This page does not exist."), false);
+  await page.see("Open price list");
+  await page.choose("#catalog-product", "Stoneware Mug");
+  await page.click("Add product");
+  await page.see("Stoneware Mug");
+  const currency = (await api("GET", "/admin/dashboard_context", staff)).default_currency;
+  const shown = await api("GET", `/admin/catalogs/${catalog.id}/products?currency=${encodeURIComponent(currency)}`, staff);
+  const variant = shown.data[0].variants[0].variant_id;
+  const catalogPrice = shown.data[0].variants[0].price?.amount;
+  assert.ok(catalogPrice, "catalog price in the store currency");
+  await page.see(catalogPrice);
+  await page.choose("#catalog-rule-variant", "Stoneware Mug");
+  await page.fill("Rule minimum quantity", "6");
+  await page.click("Save quantity rule");
+  await page.see("Quantity rule saved.");
+  const companies = (await api("GET", "/admin/companies", staff)).data;
+  const acme = companies.find((row) => row.name === "Acme");
+  await page.choose("#catalog-audience-kind", "Company");
+  await page.choose("#catalog-audience-id", "Acme");
+  await page.click("Assign catalog");
+  await page.see(acme.id);
+  await page.gone("Assign catalog");
+  assert.equal(await page.exists("#catalog-audience-kind"), false);
+  await page.click("Activate catalog");
+  await page.see("active");
+
+  await page.click("Price lists", "nav");
+  await page.see("Trade");
+  const ownedRow = await page.eval(() => [...document.querySelectorAll("main table tbody tr")].map((tr) => [...tr.querySelectorAll("td")].map((td) => td.innerText.trim())).find((cells) => cells[0] === "Trade"));
+  assert.deepEqual(ownedRow?.slice(2), ["Trade"]);
+  assert.equal(ownedRow?.[2] === catalog.id, false);
+  await checkLayouts("price-lists", { desktop: true, mobile: true });
+  await page.click("Trade");
+  await page.see("Open catalog");
+  await page.click("Open catalog");
+  await until("catalog from list", async () => (await page.path()) === `/admin/${store}/products/catalogs/${catalog.id}`);
+  await page.click("Open price list");
+  await until("price list again", async () => (await page.path()) === `/admin/${store}/products/price-lists/${catalog.price_list_id}`);
+  await page.choose("#price-list-product", "Stoneware Mug");
+  await page.click("Add product to price list");
+  await until("price list variant", async () => (await page.text()).includes(variant));
+  await page.choose("#price-list-variant", variant);
+  await page.fill("#price-list-qty", "1");
+  await page.fill("#price-list-amount", "9.00");
+  await page.click("Save quantity break");
+  await page.see("9.00");
+  await page.fill("#price-list-qty", "10");
+  await page.fill("#price-list-amount", "7.00");
+  await page.click("Save quantity break");
+  await page.see("7.00");
+  if ((await page.text()).includes("Activate price list")) {
+    await page.click("Activate price list");
+  }
+  await page.see("Status: active");
+  await checkLayouts("price-list-detail", { desktop: true, mobile: true });
+
+  await page.goto(`${base}/products/price-lists?new`);
+  await page.fill("Price list name", "Standalone");
+  await page.click("Create price list", "form");
+  await page.see("Standalone");
+  await page.choose("#price-list-product", "Stoneware Mug");
+  await page.click("Add product to price list");
+  await page.choose("#price-list-variant", variant);
+  await page.fill("#price-list-qty", "5");
+  await page.fill("#price-list-amount", "8.00");
+  await page.click("Save quantity break");
+  await page.see("8.00");
+  await page.click("Activate price list");
+  await page.see("Status: active");
+  await page.click("Price lists", "nav");
+  const standaloneRow = await page.eval(() => [...document.querySelectorAll("main table tbody tr")].map((tr) => [...tr.querySelectorAll("td")].map((td) => td.innerText.trim())).find((cells) => cells[0] === "Standalone"));
+  assert.deepEqual(standaloneRow?.slice(2), ["Standalone"]);
+}
+
+async function eurListPrice() {
+  step("eur list price");
+  const eur = await startKernel(bin, dist);
+  const call = async (method, path, headers, body) => {
+    const res = await fetch(`${eur.origin}/api/v1${path}`, {
+      method,
+      headers: { "content-type": "application/json", "idempotency-key": randomUUID(), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const out = await res.json().catch(() => null);
+    assert.ok(res.ok, `${method} ${path}: ${res.status} ${JSON.stringify(out?.error)}`);
+    return out;
+  };
+  try {
+    await page.goto(eur.setupUrl);
+    await page.see("Set up this store");
+    await page.fill("First name", "Ada");
+    await page.fill("Last name", "Owner");
+    await page.fill("Email", email);
+    await page.fill("Password", password);
+    await page.fill("Confirm password", password);
+    await page.fill("Store name", "Rhein Goods");
+    await page.choose("#country_code", "Germany");
+    await page.see("Store currency: EUR");
+    await page.click("Create store");
+    await page.see("No products yet");
+    const store = (await page.path()).split("/")[2];
+    const base = `${eur.origin}/admin/${store}`;
+    await page.click("Create product", "main");
+    await until("editor", () => page.exists("#name"));
+    await page.fill("#name", "Berlin Mug");
+    await page.fill("#slug", "berlin-mug");
+    await page.fill("#sku-0", "BER-01");
+    await page.fill("#price-0", "12.00");
+    await page.fill("#stock-0", "4");
+    await page.click("Save product");
+    await until("eur product", async () => /products\/[0-9a-f-]{36}$/.test(await page.path()));
+    await page.see("Base price (EUR)");
+    await page.see("BER-01");
+
+    const session = await call("POST", "/admin/auth/login", {}, { email, password });
+    const staff = { authorization: `Bearer ${session.access_token}`, "x-ecom-store-id": store };
+    assert.equal((await call("GET", "/admin/dashboard_context", staff)).default_currency, "EUR");
+
+    await page.goto(`${base}/products/catalogs?new`);
+    await page.fill("Catalog name", "Trade");
+    await page.click("Create catalog", "form");
+    await page.see("Open price list");
+    const catalogRow = (await call("GET", "/admin/catalogs", staff)).data.find((row) => row.name === "Trade");
+    const catalog = await call("GET", `/admin/catalogs/${catalogRow.id}`, staff);
+    await page.click("Open price list");
+    await until("eur price list", async () => (await page.path()) === `/admin/${store}/products/price-lists/${catalog.price_list_id}`);
+    await page.click("Open catalog");
+    await until("eur catalog", async () => (await page.path()) === `/admin/${store}/products/catalogs/${catalog.id}`);
+    await page.choose("#catalog-product", "Berlin Mug");
+    await page.click("Add product");
+    await page.see("Berlin Mug");
+    await page.see("12.00");
+    const shown = await call("GET", `/admin/catalogs/${catalog.id}/products?currency=EUR`, staff);
+    assert.equal(shown.data[0].variants[0].price.amount, "12.00");
+    assert.equal(shown.data[0].variants[0].price.currency, "EUR");
+    const variant = shown.data[0].variants[0].variant_id;
+    await checkLayouts("eur-catalog", { desktop: true, mobile: true });
+
+    await page.click("Open price list");
+    await page.see("Open catalog");
+    await page.choose("#price-list-product", "Berlin Mug");
+    await page.click("Add product to price list");
+    await until("eur variant", async () => (await page.text()).includes(variant));
+    await page.choose("#price-list-variant", variant);
+    await page.fill("#price-list-qty", "1");
+    await page.fill("#price-list-amount", "9.00");
+    await page.click("Save quantity break");
+    await page.see("9.00");
+    assert.equal((await page.text()).includes("currency must match the store currency"), false);
+    const listed = await call("GET", `/admin/price_lists/${catalog.price_list_id}/products`, staff);
+    assert.equal(listed.data.some((row) => row.amount === "9.00"), true);
+    await checkLayouts("eur-price-list", { desktop: true, mobile: true });
+  } finally {
+    await eur.close();
+  }
 }
 
 async function pluginsFlow({ store, base }) {
